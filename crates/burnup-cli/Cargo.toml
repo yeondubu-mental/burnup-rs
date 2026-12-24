@@ -1,0 +1,14 @@
+[package]
+name = "burnup-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CLI driver for burnup-rs depletion, decay heat, and oracle verification"
+
+[[bin]]
+name = "burnup"
+path = "src/main.rs"
+
+[dependencies]
+burnup-cram = { path = "../burnup-cram" }
+burnup-xs = { path = "../burnup-xs" }

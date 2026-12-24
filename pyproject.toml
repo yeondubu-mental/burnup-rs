@@ -1,0 +1,22 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "burnup-rs"
+version = "0.1.0"
+description = "CRAM depletion, decay heat, SIGMA1 Doppler broadening and spectrum collapse in Rust"
+readme = "README.md"
+license = "MIT OR Apache-2.0"
+requires-python = ">=3.9"
+classifiers = [
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+
+[tool.maturin]
+manifest-path = "crates/burnup-py/Cargo.toml"
+module-name = "burnup_rs"
+include = [{ path = "burnup_rs.pyi", format = "sdist" }]

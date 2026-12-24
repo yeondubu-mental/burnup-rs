@@ -1,0 +1,8 @@
+[package]
+name = "burnup-cram"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust zero-dependency IPF CRAM-16/48 nuclear depletion and decay-heat core"
+
+[dependencies]

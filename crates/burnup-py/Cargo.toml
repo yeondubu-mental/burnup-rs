@@ -1,0 +1,23 @@
+[package]
+name = "burnup-py"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Python bindings of burnup-rs"
+publish = false
+
+[lib]
+name = "burnup_rs"
+crate-type = ["cdylib"]
+doc = false
+
+[dependencies]
+pyo3 = { version = "0.30.1", features = ["abi3-py39"] }
+burnup-cram = { path = "../burnup-cram" }
+burnup-xs = { path = "../burnup-xs" }
+
+# This crate is its own workspace root, so the profile is repeated here.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
