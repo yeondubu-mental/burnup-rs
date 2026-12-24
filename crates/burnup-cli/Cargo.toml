@@ -2,6 +2,7 @@
 name = "burnup-cli"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "CLI driver for burnup-rs depletion, decay heat, and oracle verification"
 

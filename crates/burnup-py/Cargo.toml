@@ -2,6 +2,7 @@
 name = "burnup-py"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.94"
 license = "MIT OR Apache-2.0"
 description = "Python bindings of burnup-rs"
 publish = false

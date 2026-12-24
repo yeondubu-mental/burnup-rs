@@ -2,7 +2,7 @@
 
 Nuclear fuel depletion, decay heat and cross-section processing in pure Rust, with a command line and Python bindings.
 
-- **Depletion and decay**: CRAM-16 and CRAM-48 in incomplete partial fraction (IPF) form, on OpenMC depletion chains
+- **Depletion and decay**: CRAM-16 and CRAM-48 in incomplete partial factorization (IPF) form, on OpenMC depletion chains
 - **Cross sections**: ENDF/B-VIII.0 HDF5 reader, SIGMA1 Doppler broadening, spectrum collapse
 - **Time integration**: Predictor, CE-CM and CF4 at constant power or constant flux
 
@@ -18,6 +18,8 @@ The core workspace has **zero external Rust or C dependencies**: no BLAS, SuiteS
 | `burnup-py` | The `burnup_rs` Python module (PyO3, abi3, Python 3.9+). It is outside the core workspace, and PyO3 is its only external direct dependency |
 
 ## Quickstart
+
+Requires **Rust 1.94+**.
 
 ```sh
 cargo test --offline --locked --workspace
@@ -47,8 +49,10 @@ burnup scenarios --chain chain_casl_pwr.xml --h5-dir neutron --temp 900K
 
 # Additional checks and timing on real data
 burnup verify --chain chain_casl_pwr.xml --h5-dir neutron
-burnup bench --chain chain_casl_pwr.xml --order 48 --dt 2592000 --iters 100
+burnup bench --chain chain_casl_pwr.xml --rates rates.tsv --order 48 --dt 2592000 --iters 100
 ```
+
+Passing `--rates` benchmarks the full transmutation matrix (2508 nonzeros in the performance table below); omitting it benchmarks the 278-nonzero decay matrix.
 
 Input files are whitespace-separated, and `#` starts a comment line:
 
@@ -111,13 +115,13 @@ These numbers show agreement between two implementations of the same methods. Th
 
 ### SIGMA1 vs NJOY `BROADR`
 
-ENDF/B-VIII.0, 1 eV to 100 eV:
+ENDF/B-VIII.0:
 
-| Reaction | Temperatures | Peak cross section | Integral |
-|---|---|---|---|
-| U-238 elastic | 0 K → 600 K | 6.6e-8 | 2.8e-10 |
-| U-238 capture | 250 K → 1200 K | 1.3e-4 | 8.3e-5 |
-| Pu-239 elastic | 0 K → 900 K | 4.1e-7 | 7.5e-10 (resonance integral) |
+| Reaction | Temperatures | Energy window | Peak cross section | Integral |
+|---|---|---|---|---|
+| U-238 elastic | 0 K → 600 K | 1–100 eV | 6.6e-8 | 2.8e-10 |
+| U-238 capture | 250 K → 1200 K | 1–100 eV | 1.3e-4 | 8.3e-5 |
+| Pu-239 elastic | 0 K → 900 K | 0.1–50 eV | 4.1e-7 | 7.5e-10 (resonance integral) |
 
 The capture case starts from the 250 K table, because the library has 0 K data only for elastic scattering.
 
@@ -132,13 +136,13 @@ UO₂ fuel at 950 W/cm³ with cross sections collapsed on a model PWR spectrum:
 | Xe-135 peak after shutdown | 9.00 h (10-minute output steps), 2.31 × equilibrium | 8.90 h, analytical I-135/Xe-135 solution |
 | Sm-149 after 500 h | 1.97 × the value at shutdown | |
 
-Decay heat after 365 days of irradiation, 228-nuclide chain over Way–Wigner:
+Decay heat after 365 days of irradiation, total 228-nuclide chain (fission products + actinides) over Way–Wigner (fission products only):
 
 | Cooling time [s] | 1 | 10 | 10² | 10³ | 10⁴ | 10⁵ | 10⁶ | 10⁷ | 10⁸ |
 |---|---|---|---|---|---|---|---|---|---|
 | Ratio | 0.19 | 0.31 | 0.48 | 0.70 | 0.92 | 1.27 | 1.00 | 0.81 | 0.45 |
 
-The match at 10⁶ s is a crossing of the two curves. The CASL chain is reduced for burnup calculations and leaves out most short-lived fission products, so **it underestimates decay heat in the first hours after shutdown**. Use a full chain for that range. Way–Wigner is itself an approximate fit.
+The match at 10⁶ s is a crossing of the two curves. The numerator includes actinide decay heat (mainly U-239 and Np-239, which contribute 36–51% of the 228-nuclide total through 10⁵ s), whereas Way–Wigner is an approximate fission-product-only correlation. Meanwhile, the reduced CASL chain leaves out most short-lived fission products, so **it underestimates decay heat in the first hours after shutdown**; use a full chain for that range.
 
 ## Performance
 

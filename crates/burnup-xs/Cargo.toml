@@ -2,6 +2,7 @@
 name = "burnup-xs"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Pure-Rust ENDF/B-VIII.0 HDF5 reader, SIGMA1 Doppler broadening, spectrum collapse, and depletion time integrators"
 

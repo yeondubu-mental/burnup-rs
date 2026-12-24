@@ -2,7 +2,7 @@
 //!
 //! Implements:
 //! - Deterministic `Complex64` arithmetic and CSC sparse matrices
-//! - Left-looking sparse complex LU factorization with partial pivoting
+//! - Left-looking sparse complex LU factorization with threshold partial pivoting
 //! - Pusa (2016) Incomplete Partial Factorization (IPF) CRAM-16 and CRAM-48 with substep reuse
 //! - OpenMC depletion chain XML parser (`chain_casl_pwr.xml` and compatible schemas)
 //! - Exact OpenMC-compatible transmutation matrix assembly (decay + reactions + FPY)

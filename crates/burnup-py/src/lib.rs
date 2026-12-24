@@ -5,6 +5,7 @@
 //! refused here with a `ValueError`.
 
 use std::collections::HashMap;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -51,13 +52,13 @@ fn require(ok: bool, message: &str) -> PyResult<()> {
 }
 
 fn existing(path: &Path) -> PyResult<()> {
-    if path.exists() {
-        Ok(())
-    } else {
-        Err(PyFileNotFoundError::new_err(format!(
+    match std::fs::metadata(path) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Err(PyFileNotFoundError::new_err(format!(
             "no such file: {}",
             path.display()
-        )))
+        ))),
+        Err(e) => Err(PyOSError::new_err(format!("{}: {e}", path.display()))),
     }
 }
 
@@ -75,6 +76,13 @@ fn check_ascending(name: &str, grid: &[f64]) -> PyResult<()> {
     require(
         grid.iter().all(|e| e.is_finite()) && grid.windows(2).all(|w| w[0] <= w[1]),
         &format!("{name} must be finite and ascending"),
+    )
+}
+
+fn check_non_negative_energies(name: &str, energies: &[f64]) -> PyResult<()> {
+    require(
+        energies.iter().all(|e| e.is_finite() && *e >= 0.0),
+        &format!("{name} must be finite and non-negative"),
     )
 }
 
@@ -530,7 +538,8 @@ impl EndfNuclide {
 ///
 /// `delta_kt_ev` is k (T2 - T1) in eV; at zero the input is only interpolated.
 /// `low_energy` is the shape below the first point: `one_over_v` or `constant`.
-/// Output energies that are not positive give NaN.
+/// `window_half_width` cuts off the kernel exp(-t^2), which is zero beyond the
+/// largest accepted value of 28. An output energy of zero gives NaN.
 #[pyfunction]
 #[pyo3(signature = (e_in, xs_in, awr, delta_kt_ev, e_out, low_energy="one_over_v", window_half_width=6.5))]
 #[allow(clippy::too_many_arguments)]
@@ -558,6 +567,8 @@ fn broaden(
         e_in.len() == xs_in.len(),
         "e_in and xs_in must have the same length",
     )?;
+    check_non_negative_energies("e_in", &e_in)?;
+    check_non_negative_energies("e_out", &e_out)?;
     check_ascending("e_in", &e_in)?;
     require(
         awr.is_finite() && awr > 0.0,
@@ -568,8 +579,8 @@ fn broaden(
         "delta_kt_ev must be finite and non-negative",
     )?;
     require(
-        window_half_width.is_finite() && window_half_width > 0.0,
-        "window_half_width must be finite and positive",
+        window_half_width.is_finite() && window_half_width > 0.0 && window_half_width <= 28.0,
+        "window_half_width must be positive and at most 28",
     )?;
     let config = xs::Sigma1Config {
         window_half_width,

@@ -174,18 +174,35 @@ impl PwrSpectrum {
         if e_ev.is_nan() || e_ev <= 0.0 {
             return 0.0;
         }
+        // exp(-x) underflows to zero beyond this. Returning zero there avoids inf * 0 and
+        // inf - inf, which are NaN, at extreme energies.
+        const EXP_UNDERFLOW: f64 = 745.0;
+
         let x = e_ev / self.kt_ev;
-        let maxwellian = x * (-x).exp() / self.kt_ev;
+        let maxwellian = if x > EXP_UNDERFLOW {
+            0.0
+        } else {
+            x * (-x).exp() / self.kt_ev
+        };
 
         let switch_on = -(-(e_ev / self.e_th).powi(2)).exp_m1();
         let switch_off = (-e_ev / self.e_fast).exp();
         let lethargy_width = (self.e_fast / self.e_th).ln() - 0.5 * EULER_GAMMA;
-        let slowing_down = switch_on * switch_off / (e_ev * lethargy_width);
+        let slowing_down = if switch_off == 0.0 {
+            0.0
+        } else {
+            switch_on * switch_off / (e_ev * lethargy_width)
+        };
 
         // exp(-E/a) sinh(s), arranged to avoid overflow and cancellation.
         let (a, b) = (self.watt_a, self.watt_b);
         let s = (b * e_ev).sqrt();
-        let watt_shape = -0.5 * (s - e_ev / a).exp() * (-2.0 * s).exp_m1();
+        let exponent = s - e_ev / a;
+        let watt_shape = if exponent.is_nan() || exponent < -EXP_UNDERFLOW {
+            0.0
+        } else {
+            -0.5 * exponent.exp() * (-2.0 * s).exp_m1()
+        };
         let watt_integral = (0.25 * PI * a.powi(3) * b).sqrt() * (0.25 * a * b).exp();
 
         self.w_thermal * maxwellian
@@ -601,5 +618,20 @@ mod tests {
         let got = lib.fission_power_per_unit_flux(&chain, &[1e24, 1e24, 2e23]);
         let want = (40.0 * 2.0e8 + 0.2 * 100.0 * 2.1e8) * JOULE_PER_EV;
         assert_rel(got, want, 1e-14);
+    }
+
+    #[test]
+    fn pwr_spectrum_vanishes_at_extreme_energies() {
+        let spectrum = PwrSpectrum::typical_pwr(600.0);
+        for e in [1e10, 1e155, 1e308, 1.7e308, f64::MAX, f64::INFINITY] {
+            assert_eq!(spectrum.eval(e), 0.0, "{e:e}");
+        }
+        for e in [f64::from_bits(1), 1e-308, 1e-100, 38.0, 39.0, 7e7, 8e7, 1e9] {
+            let flux = spectrum.eval(e);
+            assert!(flux.is_finite() && flux >= 0.0, "{e:e}: {flux:e}");
+        }
+        let table = spectrum.to_tabulated(&[1.0, 1.7e308]);
+        assert!(table.flux_per_ev[0] > 0.0);
+        assert_eq!(table.flux_per_ev[1], 0.0);
     }
 }

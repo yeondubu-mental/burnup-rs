@@ -45,18 +45,48 @@ impl Complex64 {
         self.re.hypot(self.im)
     }
 
-    /// Reciprocal by Smith's scaled formula. The reciprocal of zero is not finite.
+    /// Reciprocal, with the scaling of the division. The reciprocal of zero is not finite.
     #[inline]
     pub fn inv(self) -> Self {
-        let (c, d) = (self.re, self.im);
+        Self::ONE / self
+    }
+
+    /// Whether both parts are finite.
+    #[inline]
+    pub fn is_finite(self) -> bool {
+        self.re.is_finite() && self.im.is_finite()
+    }
+
+    /// Power of two that moves an operand of a division away from the limits of the `f64`
+    /// range, where sums overflow or lose digits as subnormals; 1 for ordinary magnitudes.
+    #[inline]
+    fn prescale(self) -> f64 {
+        // The ratio of any two factors is also representable.
+        const DOWN: f64 = 1.0 / (1u64 << 60) as f64;
+        const UP: f64 = (1u128 << 110) as f64;
+        let max = self.re.abs().max(self.im.abs());
+        if max > 1e300 {
+            DOWN
+        } else if max < 1e-290 {
+            UP
+        } else {
+            1.0
+        }
+    }
+
+    /// Smith's formula without scaling.
+    #[inline]
+    fn div_smith(self, rhs: Self) -> Self {
+        let (a, b) = (self.re, self.im);
+        let (c, d) = (rhs.re, rhs.im);
         if c.abs() >= d.abs() {
             let r = d / c;
             let den = c + d * r;
-            Self::new(1.0 / den, -r / den)
+            Self::new((a + b * r) / den, (b - a * r) / den)
         } else {
             let r = c / d;
             let den = c * r + d;
-            Self::new(r / den, -1.0 / den)
+            Self::new((a * r + b) / den, (b * r - a) / den)
         }
     }
 }
@@ -90,19 +120,16 @@ impl Mul for Complex64 {
 
 impl Div for Complex64 {
     type Output = Self;
-    /// Smith's scaled division: `|rhs|^2` is never formed, so it cannot overflow or underflow.
+    /// Smith's division: `|rhs|^2` is never formed. Operands of extreme magnitude are scaled by
+    /// powers of two first, each by its own, because a common factor that rescues one operand
+    /// can push the other out of range.
     #[inline]
     fn div(self, rhs: Self) -> Self {
-        let (a, b) = (self.re, self.im);
-        let (c, d) = (rhs.re, rhs.im);
-        if c.abs() >= d.abs() {
-            let r = d / c;
-            let den = c + d * r;
-            Self::new((a + b * r) / den, (b - a * r) / den)
+        let (m, n) = (self.prescale(), rhs.prescale());
+        if m == 1.0 && n == 1.0 {
+            self.div_smith(rhs)
         } else {
-            let r = c / d;
-            let den = c * r + d;
-            Self::new((a * r + b) / den, (b * r - a) / den)
+            (self * m).div_smith(rhs * n) * (n / m)
         }
     }
 }
@@ -255,5 +282,33 @@ mod tests {
     fn display() {
         assert_eq!(Complex64::new(1.5, -2.0).to_string(), "1.5-2i");
         assert_eq!(format!("{:.2}", Complex64::new(1.0, 2.0)), "1.00+2.00i");
+    }
+
+    #[test]
+    fn division_at_the_limits_of_the_range() {
+        let z = Complex64::new(1e308, 1e308);
+        assert_close(z / z, Complex64::ONE, 1e-15);
+        assert_close(
+            z / Complex64::new(2.0, 2.0),
+            Complex64::new(5e307, 0.0),
+            1e-15,
+        );
+        assert_close(z.inv() * z, Complex64::ONE, 1e-14); // the reciprocal is subnormal
+
+        // Subnormal operands: 1, 2, 3 and 4 units of 2^-1074.
+        let ulp = f64::from_bits(1);
+        let z = Complex64::new(3.0 * ulp, ulp);
+        assert_close(z / z, Complex64::ONE, 1e-15);
+        let q = Complex64::new(ulp, 2.0 * ulp) / Complex64::new(3.0 * ulp, 4.0 * ulp);
+        assert_close(q, Complex64::new(0.44, 0.08), 1e-15);
+
+        // Finite quotient of a large numerator and a small divisor.
+        let q = Complex64::new(1e155, 1e155) / Complex64::new(1e-151, 1e-151);
+        assert_close(q, Complex64::new(1e306, 0.0), 1e-15);
+
+        // Only the numerator is subnormal: (3 + i) / (1 + 2i) = 1 - i.
+        let s = 1.0 / (1u64 << 60) as f64;
+        let q = Complex64::new(3.0 * ulp, ulp) / Complex64::new(s, 2.0 * s);
+        assert_close(q, Complex64::new(ulp / s, -ulp / s), 1e-15);
     }
 }

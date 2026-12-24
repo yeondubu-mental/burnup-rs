@@ -1,7 +1,8 @@
 //! Sparse complex LU factorization of shifted depletion matrices.
 //!
-//! Left-looking Gilbert-Peierls algorithm with partial pivoting, following T. A. Davis,
-//! *Direct Methods for Sparse Linear Systems* (SIAM, 2006), chapter 6.
+//! Left-looking Gilbert-Peierls algorithm with threshold partial pivoting, following
+//! T. A. Davis, *Direct Methods for Sparse Linear Systems* (SIAM, 2006), chapter 6. The
+//! diagonal entry is the pivot unless it is smaller than a tenth of the largest candidate.
 
 use std::fmt;
 
@@ -166,18 +167,20 @@ impl ComplexSparseLu {
             let mut max_row = UNPIVOTED;
             let mut max_norm = 0.0;
             let mut diag_norm = 0.0;
-            let mut diag_available = false;
             for &row in reach.topological() {
+                // Rows that are already pivoted go into U and must be finite as well.
+                if !x[row].is_finite() {
+                    return Err(overflow_at(k));
+                }
                 if pinv[row] != UNPIVOTED {
                     continue;
                 }
                 let norm = x[row].norm();
                 if !norm.is_finite() {
-                    return Err(SolverError::SingularMatrix { col: k });
+                    return Err(overflow_at(k));
                 }
                 if row == col {
                     diag_norm = norm;
-                    diag_available = true;
                 }
                 if norm > max_norm || (norm == max_norm && row == col) {
                     max_norm = norm;
@@ -187,7 +190,8 @@ impl ComplexSparseLu {
             if max_row == UNPIVOTED || max_norm == 0.0 {
                 return Err(SolverError::SingularMatrix { col: k });
             }
-            let pivot_row = if diag_available && diag_norm >= DIAG_PIVOT_THRESH * max_norm {
+            // The threshold rounds to zero for the smallest subnormals; a zero is never a pivot.
+            let pivot_row = if diag_norm > 0.0 && diag_norm >= DIAG_PIVOT_THRESH * max_norm {
                 col
             } else {
                 max_row
@@ -280,6 +284,12 @@ impl ComplexSparseLu {
     pub fn nnz_u(&self) -> usize {
         self.u.rows.len() + self.n
     }
+}
+
+fn overflow_at(step: usize) -> SolverError {
+    SolverError::InvalidInput(format!(
+        "matrix entries overflow at elimination step {step}"
+    ))
 }
 
 /// Validates `a` and builds `dt * a - shift * I` without storing exact zeros.
@@ -655,5 +665,53 @@ mod tests {
             SolverError::InvalidInput("bad".into()).to_string(),
             "invalid input: bad"
         );
+    }
+
+    #[test]
+    fn cancelled_diagonal_is_not_a_pivot() {
+        // Eliminating column 0 cancels the diagonal of column 1 exactly. The only other
+        // candidate is so small that a tenth of it rounds to zero.
+        let tiny = f64::from_bits(1);
+        let a = CscMatrix::from_triplets(
+            3,
+            3,
+            &[
+                (0, 0, 1.0),
+                (1, 0, 1.0),
+                (0, 1, 1.0),
+                (1, 1, 1.0),
+                (2, 1, tiny),
+                (0, 2, 1.0),
+                (1, 2, 2.0),
+                (2, 2, 1.0),
+            ],
+        );
+        let lu = ComplexSparseLu::factorize_shifted(&a, 1.0, Complex64::ZERO).unwrap();
+        let x = lu.solve_real_rhs(&[2.0, 2.0, tiny]).unwrap();
+        assert_eq!(x, [Complex64::ONE, Complex64::ONE, Complex64::ZERO]);
+    }
+
+    #[test]
+    fn overflow_during_factorization_is_reported() {
+        // Eliminating the last column overflows only in row 1, which is already pivoted; the
+        // remaining candidate in row 2 stays finite.
+        let big = 1.7e308;
+        let a = CscMatrix::from_triplets(
+            3,
+            3,
+            &[
+                (0, 0, 1.0),
+                (1, 0, 1.0),
+                (0, 1, 0.5),
+                (1, 1, 1.0),
+                (0, 2, big),
+                (1, 2, -big),
+                (2, 2, 1.0),
+            ],
+        );
+        assert!(matches!(
+            ComplexSparseLu::factorize_shifted(&a, 1.0, Complex64::ZERO),
+            Err(SolverError::InvalidInput(msg)) if msg.contains("step 2")
+        ));
     }
 }

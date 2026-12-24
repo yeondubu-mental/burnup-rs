@@ -98,6 +98,37 @@ class ChainTest(Base):
                 '<decay type="beta-" target="Xe135" branching_ratio="1.0"/></nuclide></depletion_chain>'
             )
 
+    def test_invalid_chains(self):
+        def document(half_life, levels, root="depletion_chain"):
+            nested = "<x>" * levels + "</x>" * levels
+            return f'<{root}><nuclide name="I135" half_life="{half_life}"/>{nested}</{root}>'
+
+        self.assertEqual(b.DepletionChain.from_xml_str(document(23652, 10)).nuclide_names(), ["I135"])
+        for name, xml in {
+            "no chain": "<other/>",
+            "wrong root element": document(23652, 0, root="other"),
+            "no nuclides": "<depletion_chain/>",
+            "zero half-life": document(0, 0),
+            "nesting beyond 64 levels": document(23652, 100),
+        }.items():
+            with self.subTest(name), self.assertRaises(ValueError):
+                b.DepletionChain.from_xml_str(xml)
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "directory permissions are not enforced")
+    def test_permission_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            locked = Path(d) / "locked"
+            locked.mkdir()
+            (locked / "data").write_text(CHAIN)
+            locked.chmod(0)
+            try:
+                for read in (b.DepletionChain.from_xml_file, b.EndfNuclide.open):
+                    with self.assertRaises(OSError) as caught:
+                        read(locked / "data")
+                    self.assertNotIsInstance(caught.exception, FileNotFoundError)
+            finally:
+                locked.chmod(0o700)
+
 
 class CramTest(Base):
     def test_two_nuclide_decay(self):
@@ -215,16 +246,29 @@ class Sigma1Test(Base):
     def test_zero_temperature_change_interpolates(self):
         self.assertEqual(b.broaden([1.0, 3.0], [2.0, 4.0], 1.0, 0.0, [2.0]), [3.0])
 
+    def test_widest_window(self):
+        args = ([1e-5, 1e3], [10.0, 20.0], self.AWR, self.DKT, [1e-4, 1.0, 100.0])
+        for got, want in zip(b.broaden(*args, window_half_width=28.0), b.broaden(*args)):
+            self.assertRel(got, want, 1e-12)
+
     def test_errors(self):
         e, xs = [1.0, 2.0], [1.0, 1.0]
         for call in (
             lambda: b.broaden([], [], 1.0, 0.1, [1.0]),
             lambda: b.broaden(e, [1.0], 1.0, 0.1, [1.0]),
             lambda: b.broaden([2.0, 1.0], xs, 1.0, 0.1, [1.0]),
+            lambda: b.broaden([-1.0, 1.0], xs, 1.0, 0.1, [1.0]),
+            lambda: b.broaden([1.0, math.inf], xs, 1.0, 0.1, [1.0]),
             lambda: b.broaden(e, xs, 0.0, 0.1, [1.0]),
             lambda: b.broaden(e, xs, 1.0, -0.1, [1.0]),
+            lambda: b.broaden(e, xs, 1.0, math.nan, [1.0]),
+            lambda: b.broaden(e, xs, 1.0, 0.1, [-1.0, 1.0]),
+            lambda: b.broaden(e, xs, 1.0, 0.1, [1.0, math.nan]),
             lambda: b.broaden(e, xs, 1.0, 0.1, [1.0], low_energy="linear"),
             lambda: b.broaden(e, xs, 1.0, 0.1, [1.0], window_half_width=0.0),
+            lambda: b.broaden(e, xs, 1.0, 0.1, [1.0], window_half_width=28.5),
+            lambda: b.broaden(e, xs, 1.0, 0.1, [1.0], window_half_width=1e300),
+            lambda: b.broaden(e, xs, 1.0, 0.1, [1.0], window_half_width=math.nan),
         ):
             with self.assertRaises(ValueError):
                 call()
@@ -238,6 +282,12 @@ class CollapseTest(Base):
         self.assertTrue(all(f >= 0 for f in flux))
         self.assertRel(trapezoid(e, flux), 1.0, 1e-12)
         self.assertRel(b.collapse_one_group([1e-5, 2e7], [7.0, 7.0], 0, e, flux), 7.0, 1e-12)
+
+    def test_pwr_spectrum_at_extreme_energy(self):
+        e = [1.0, 1.7e308]
+        flux = b.pwr_spectrum(600.0, e)
+        self.assertTrue(all(math.isfinite(f) and f >= 0 for f in flux), flux)
+        self.assertRel(trapezoid(e, flux), 1.0, 1e-12)
 
     def test_linear_times_linear(self):
         # Integral of E * E over 0..2, divided by the integral of E.

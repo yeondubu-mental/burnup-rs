@@ -27,6 +27,15 @@ const MSG_ATTRIBUTE: u16 = 0x000C;
 const MSG_CONTINUATION: u16 = 0x0010;
 const MSG_SYMBOL_TABLE: u16 = 0x0011;
 
+// Limits on untrusted metadata, far above what OpenMC libraries need. Overlapping structures
+// could otherwise make a small file expand into gigabytes.
+const MAX_HEADER_MESSAGES: usize = 4096;
+/// Total size of the message blocks of one object header.
+const MAX_HEADER_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_LINK_NAME_BYTES: usize = 4096;
+/// B-tree and symbol-table nodes of one group, and separately its links.
+const MAX_GROUP_ENTRIES: usize = 65_536;
+
 /// Failure while reading an HDF5 file.
 #[derive(Debug, Clone)]
 pub enum Hdf5Error {
@@ -127,6 +136,18 @@ fn le_uint(bytes: &[u8]) -> u64 {
 fn c_string(bytes: &[u8]) -> String {
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+/// NUL-terminated link name at the start of `bytes`.
+fn link_name(bytes: &[u8]) -> Result<String> {
+    // The limit is applied before copying: without a NUL the rest of the heap would match.
+    let window = &bytes[..bytes.len().min(MAX_LINK_NAME_BYTES + 1)];
+    match window.iter().position(|&b| b == 0) {
+        Some(end) => Ok(String::from_utf8_lossy(&window[..end]).into_owned()),
+        None => format_err(format!(
+            "link name is unterminated or longer than {MAX_LINK_NAME_BYTES} bytes"
+        )),
+    }
 }
 
 fn pad8(n: usize) -> usize {
@@ -310,6 +331,13 @@ fn parse_layout(buf: &[u8]) -> Result<Storage> {
     unsupported(format!("data layout class {class} (chunked or virtual)"))
 }
 
+/// Description of a scalar or one-dimensional numeric dataset.
+struct Dataset {
+    len: u64,
+    datatype: Datatype,
+    storage: Storage,
+}
+
 struct Message {
     kind: u16,
     shared: bool,
@@ -374,8 +402,8 @@ impl Hdf5File {
         self.resolve(path).is_ok()
     }
 
-    /// Reads a scalar or one-dimensional numeric dataset as `f64`.
-    pub fn read_f64_vec(&self, path: &str) -> Result<Vec<f64>> {
+    /// Reads the header of a numeric dataset, but not its data.
+    fn dataset(&self, path: &str) -> Result<Dataset> {
         let messages = self.messages(self.resolve(path)?)?;
         for (kind, what) in [
             (MSG_FILTERS, "filtered (compressed) dataset"),
@@ -398,14 +426,27 @@ impl Hdf5File {
         if datatype.class == TypeClass::FixedString {
             return format_err(format!("{path}: expected numbers, found strings"));
         }
-        let layout = parse_layout(body(MSG_LAYOUT, "data layout")?)?;
-        let size = element_count(&dims)?
+        Ok(Dataset {
+            len: element_count(&dims)?,
+            datatype,
+            storage: parse_layout(body(MSG_LAYOUT, "data layout")?)?,
+        })
+    }
+
+    /// Reads a scalar or one-dimensional numeric dataset as `f64`.
+    pub fn read_f64_vec(&self, path: &str) -> Result<Vec<f64>> {
+        let Dataset {
+            len,
+            datatype,
+            storage,
+        } = self.dataset(path)?;
+        let size = len
             .checked_mul(datatype.size as u64)
             .ok_or_else(|| Hdf5Error::Format(format!("{path}: size overflows")))?;
         if size == 0 {
             return Ok(Vec::new());
         }
-        let raw = match layout {
+        let raw = match storage {
             Storage::Compact(raw) => raw,
             Storage::Contiguous(UNDEFINED) => {
                 return unsupported(format!("{path}: dataset was never written"))
@@ -525,9 +566,17 @@ impl Hdf5File {
 
         let mut messages = Vec::new();
         let mut visited = HashSet::new();
+        let (mut message_count, mut header_bytes) = (0usize, 0u64);
         while let Some((offset, size)) = blocks.pop() {
             if !visited.insert(offset) {
                 return format_err("cyclic object header continuation");
+            }
+            // Distinct blocks may still overlap, so their total size is limited as well.
+            header_bytes = header_bytes.saturating_add(size);
+            if header_bytes > MAX_HEADER_BYTES {
+                return format_err(format!(
+                    "object header is larger than {MAX_HEADER_BYTES} bytes"
+                ));
             }
             let block = self.read_at(offset, size)?;
             let mut c = Cursor::new(&block);
@@ -538,6 +587,12 @@ impl Hdf5File {
             };
             // A version 2 block may end in a gap smaller than a message prefix.
             while c.remaining() >= prefix {
+                message_count += 1;
+                if message_count > MAX_HEADER_MESSAGES {
+                    return format_err(format!(
+                        "object header has more than {MAX_HEADER_MESSAGES} messages"
+                    ));
+                }
                 let (kind, size, flags) = if v2_flags.is_none() {
                     let fields = (c.u16()?, c.u16()? as usize, c.u8()?);
                     c.skip(3)?;
@@ -584,7 +639,7 @@ impl Hdf5File {
             let (btree, heap) = (c.u64()?, c.u64()?);
             let names = self.local_heap(heap)?;
             let mut links = Vec::new();
-            self.walk_btree(btree, None, &names, &mut links)?;
+            self.walk_btree(btree, None, &names, &mut HashSet::new(), &mut links)?;
             return Ok(links);
         }
         let mut links = Vec::new();
@@ -619,20 +674,24 @@ impl Hdf5File {
 
     /// Collects the entries below a version 1 group B-tree node, in name order.
     ///
-    /// `parent_level` forces levels to decrease, which bounds the recursion.
+    /// `parent_level` forces levels to decrease, which bounds the recursion. `visited` holds
+    /// the addresses of all nodes read so far: in a tree each node has one parent, and shared
+    /// nodes would make the traversal exponential in the depth.
     fn walk_btree(
         &self,
         address: u64,
         parent_level: Option<u8>,
         names: &[u8],
+        visited: &mut HashSet<u64>,
         links: &mut Vec<(String, u64)>,
     ) -> Result<()> {
+        visit_node(visited, address)?;
         let head = self.read_at(address, 24)?;
         if head[..4] != *b"TREE" || head[4] != 0 {
             return format_err("invalid group B-tree node");
         }
         let level = head[5];
-        if parent_level.is_some_and(|p| level + 1 != p) {
+        if parent_level.is_some() && level.checked_add(1) != parent_level {
             return format_err("inconsistent B-tree levels");
         }
         let entries = le_uint(&head[6..8]);
@@ -641,8 +700,9 @@ impl Hdf5File {
         for pair in body.as_chunks::<16>().0 {
             let child = le_uint(&pair[8..]);
             if level > 0 {
-                self.walk_btree(child, Some(level), names, links)?;
+                self.walk_btree(child, Some(level), names, visited, links)?;
             } else {
+                visit_node(visited, child)?;
                 self.symbol_node(child, names, links)?;
             }
         }
@@ -660,7 +720,11 @@ impl Hdf5File {
             return format_err("missing symbol table node signature");
         }
         let body = self.read_at(address + 8, le_uint(&head[6..8]) * 40)?;
-        for entry in body.as_chunks::<40>().0 {
+        let entries = body.as_chunks::<40>().0;
+        if links.len() + entries.len() > MAX_GROUP_ENTRIES {
+            return format_err(format!("group has more than {MAX_GROUP_ENTRIES} links"));
+        }
+        for entry in entries {
             let name_offset = le_uint(&entry[..8]);
             let name = usize::try_from(name_offset)
                 .ok()
@@ -672,10 +736,23 @@ impl Hdf5File {
             } else {
                 le_uint(&entry[8..16])
             };
-            links.push((c_string(name), target));
+            links.push((link_name(name)?, target));
         }
         Ok(())
     }
+}
+
+/// Records a B-tree or symbol-table node, which may be reached only once.
+fn visit_node(visited: &mut HashSet<u64>, address: u64) -> Result<()> {
+    if !visited.insert(address) {
+        return format_err("cyclic or duplicate B-tree node");
+    }
+    if visited.len() > MAX_GROUP_ENTRIES {
+        return format_err(format!(
+            "group B-tree has more than {MAX_GROUP_ENTRIES} nodes"
+        ));
+    }
+    Ok(())
 }
 
 /// Parses a version 2 group link message.
@@ -694,6 +771,9 @@ fn parse_link(body: &[u8]) -> Result<(String, u64)> {
 }
 
 /// One nuclide of an OpenMC neutron library. Clones share the open file.
+///
+/// Energies, kT and the weight ratio are checked on reading. Broadening and collapse assert or
+/// assume that they are valid, so a malformed file must fail here with an error.
 #[derive(Debug, Clone)]
 pub struct EndfNuclide {
     /// Name of the nuclide group, e.g. `U238` or `Am242_m1`.
@@ -725,6 +805,9 @@ impl EndfNuclide {
         };
         let (a, z, metastable) = (attr("A")?, attr("Z")?, attr("metastable")?);
         let awr = file.read_attr_f64(&root, "atomic_weight_ratio")?;
+        if !awr.is_finite() || awr <= 0.0 {
+            return format_err(format!("{root}: atomic_weight_ratio is {awr}"));
+        }
         Ok(Self {
             name,
             a,
@@ -745,14 +828,26 @@ impl EndfNuclide {
         if temp_label == "0K" {
             return Ok(0.0);
         }
-        self.file
-            .read_f64_scalar(&format!("/{}/kTs/{temp_label}", self.name))
+        let path = format!("/{}/kTs/{temp_label}", self.name);
+        let kt = self.file.read_f64_scalar(&path)?;
+        if !kt.is_finite() || kt < 0.0 {
+            return format_err(format!("{path}: kT is {kt}"));
+        }
+        Ok(kt)
     }
 
-    /// Energy grid in eV shared by all reactions at a temperature.
+    /// Energy grid in eV shared by all reactions at a temperature, in ascending order.
     pub fn energy_grid(&self, temp_label: &str) -> Result<Vec<f64>> {
-        self.file
-            .read_f64_vec(&format!("/{}/energy/{temp_label}", self.name))
+        let path = self.energy_path(temp_label);
+        let grid = self.file.read_f64_vec(&path)?;
+        let valid = grid.iter().all(|e| e.is_finite() && *e >= 0.0)
+            && grid.windows(2).all(|w| w[0] <= w[1]);
+        if !valid {
+            return format_err(format!(
+                "{path}: energies are not finite, non-negative and ascending"
+            ));
+        }
+        Ok(grid)
     }
 
     /// Sorted MT numbers of the stored reactions.
@@ -778,6 +873,9 @@ impl EndfNuclide {
     }
 
     /// Threshold index into the energy grid, and cross sections in barns from there on.
+    ///
+    /// The cross sections always cover `energy_grid[threshold..]` exactly; a file in which they
+    /// do not is rejected.
     pub fn reaction_xs(&self, mt: u32, temp_label: &str) -> Result<(usize, Vec<f64>)> {
         let path = format!("{}/{temp_label}/xs", self.reaction_path(mt));
         let xs = self.file.read_f64_vec(&path)?;
@@ -787,6 +885,14 @@ impl EndfNuclide {
             Err(Hdf5Error::NotFound(_)) => 0,
             Err(e) => return Err(e),
         };
+        // Only the header of the grid is read here.
+        let grid = self.file.dataset(&self.energy_path(temp_label))?.len;
+        if threshold.checked_add(xs.len()).map(|n| n as u64) != Some(grid) {
+            return format_err(format!(
+                "{path}: threshold {threshold} + {} points do not match the grid of {grid}",
+                xs.len()
+            ));
+        }
         Ok((threshold, xs))
     }
 
@@ -794,17 +900,12 @@ impl EndfNuclide {
     pub fn reaction_full_grid(&self, mt: u32, temp_label: &str) -> Result<(Vec<f64>, Vec<f64>)> {
         let (threshold, xs) = self.reaction_xs(mt, temp_label)?;
         let mut energies = self.energy_grid(temp_label)?;
-        if threshold.checked_add(xs.len()) != Some(energies.len()) {
-            return format_err(format!(
-                "{} MT {mt} at {temp_label}: threshold {threshold} + {} points do not match \
-                 the grid of {}",
-                self.name,
-                xs.len(),
-                energies.len()
-            ));
-        }
         energies.drain(..threshold);
         Ok((energies, xs))
+    }
+
+    fn energy_path(&self, temp_label: &str) -> String {
+        format!("/{}/energy/{temp_label}", self.name)
     }
 
     fn reaction_path(&self, mt: u32) -> String {
@@ -983,5 +1084,396 @@ mod tests {
             assert_eq!(datatype.to_f64(raw).unwrap(), -7.0);
         }
         assert!(Attribute::parse(&build(1)[..20]).is_err());
+    }
+
+    // Synthetic files, so that the reader is tested without an installed library.
+
+    /// Little-endian `f64` and `i32` datatype messages.
+    const F64_TYPE: [u8; 20] = [
+        0x11, 0x20, 0x3F, 0, 8, 0, 0, 0, 0, 0, 64, 0, 52, 11, 0, 52, 0xFF, 0x03, 0, 0,
+    ];
+    const I32_TYPE: [u8; 12] = [0x10, 0x08, 0, 0, 4, 0, 0, 0, 0, 0, 32, 0];
+
+    /// Group leaf and internal node K values of the superblock; nodes hold up to 2 K entries.
+    const LEAF_K: usize = 4;
+    const INTERNAL_K: usize = 16;
+
+    type RawMessage = (u16, Vec<u8>);
+
+    fn le_bytes(values: &[u64]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    fn padded(bytes: &[u8]) -> Vec<u8> {
+        let mut out = bytes.to_vec();
+        out.resize(pad8(bytes.len()), 0);
+        out
+    }
+
+    fn dataspace(dims: &[u64]) -> Vec<u8> {
+        let mut out = vec![1, dims.len() as u8, 0, 0, 0, 0, 0, 0];
+        out.extend(le_bytes(dims));
+        out
+    }
+
+    fn scalar_attr(name: &str, datatype: &[u8], data: &[u8]) -> RawMessage {
+        let name = [name.as_bytes(), b"\0"].concat();
+        let space = dataspace(&[]);
+        let mut body = vec![1, 0];
+        for size in [name.len(), datatype.len(), space.len()] {
+            body.extend((size as u16).to_le_bytes());
+        }
+        for part in [&name[..], datatype, &space, data] {
+            body.extend(padded(part));
+        }
+        (MSG_ATTRIBUTE, body)
+    }
+
+    fn i32_attr(name: &str, value: i32) -> RawMessage {
+        scalar_attr(name, &I32_TYPE, &value.to_le_bytes())
+    }
+
+    fn f64_attr(name: &str, value: f64) -> RawMessage {
+        scalar_attr(name, &F64_TYPE, &value.to_le_bytes())
+    }
+
+    /// Version 1 messages with their prefixes.
+    fn encode_messages(messages: &[RawMessage]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (kind, body) in messages {
+            let body = padded(body);
+            out.extend(kind.to_le_bytes());
+            out.extend((body.len() as u16).to_le_bytes());
+            out.extend([0; 4]);
+            out.extend(body);
+        }
+        out
+    }
+
+    /// Writer for version 0 files. Every method appends one structure and returns its address.
+    struct Builder(Vec<u8>);
+
+    impl Builder {
+        fn new() -> Self {
+            Self(vec![0; 96]) // superblock, filled in by `finish`
+        }
+
+        fn append(&mut self, bytes: &[u8]) -> u64 {
+            let address = self.0.len();
+            self.0.extend(padded(bytes));
+            address as u64
+        }
+
+        /// Object header; the messages in `more` go into a continuation block.
+        fn object(&mut self, messages: &[RawMessage], more: &[RawMessage]) -> u64 {
+            let mut messages = messages.to_vec();
+            if !more.is_empty() {
+                let block = encode_messages(more);
+                let extent = [self.append(&block), block.len() as u64];
+                messages.push((MSG_CONTINUATION, le_bytes(&extent)));
+            }
+            let body = encode_messages(&messages);
+            let mut out = vec![1, 0];
+            out.extend(((messages.len() + more.len()) as u16).to_le_bytes());
+            out.extend(1u32.to_le_bytes());
+            out.extend((body.len() as u32).to_le_bytes());
+            out.extend([0; 4]);
+            out.extend(body);
+            self.append(&out)
+        }
+
+        fn dataset(&mut self, values: &[f64], dims: &[u64], attrs: &[RawMessage]) -> u64 {
+            let data: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let address = self.append(&data);
+            let mut layout = vec![3, 1];
+            layout.extend(le_bytes(&[address, data.len() as u64]));
+            let mut messages = vec![
+                (MSG_DATASPACE, dataspace(dims)),
+                (MSG_DATATYPE, F64_TYPE.to_vec()),
+                (MSG_LAYOUT, layout),
+            ];
+            messages.extend_from_slice(attrs);
+            self.object(&messages, &[])
+        }
+
+        /// Heap holding `data` as its data segment, without free space.
+        fn heap(&mut self, data: &[u8]) -> u64 {
+            let data = padded(data);
+            let segment = self.append(&data);
+            let mut out = b"HEAP\0\0\0\0".to_vec();
+            out.extend(le_bytes(&[data.len() as u64, 1, segment]));
+            self.append(&out)
+        }
+
+        /// Symbol-table node of `(name offset, object header)` entries.
+        fn symbols(&mut self, entries: &[(u64, u64)]) -> u64 {
+            let mut out = b"SNOD\x01\0".to_vec();
+            out.extend((entries.len() as u16).to_le_bytes());
+            for &(name, object) in entries {
+                out.extend(le_bytes(&[name, object, 0, 0, 0]));
+            }
+            out.resize(out.len().max(8 + 2 * LEAF_K * 40), 0);
+            self.append(&out)
+        }
+
+        fn btree(&mut self, level: u8, children: &[u64], last_key: u64) -> u64 {
+            let mut out = b"TREE\0".to_vec();
+            out.push(level);
+            out.extend((children.len() as u16).to_le_bytes());
+            out.extend(le_bytes(&[UNDEFINED, UNDEFINED, 0]));
+            for &child in children {
+                out.extend(le_bytes(&[child, last_key]));
+            }
+            out.resize(out.len().max(24 + (4 * INTERNAL_K + 1) * 8), 0);
+            self.append(&out)
+        }
+
+        /// Group of children given in name order.
+        fn group(&mut self, children: &[(&str, u64)], attrs: &[RawMessage]) -> u64 {
+            let mut names = vec![0; 8];
+            let mut entries = Vec::new();
+            for &(name, object) in children {
+                entries.push((names.len() as u64, object));
+                names.extend(padded(&[name.as_bytes(), b"\0"].concat()));
+            }
+            let heap = self.heap(&names);
+            let symbols = self.symbols(&entries);
+            let last_key = entries.last().map_or(0, |e| e.0);
+            let btree = self.btree(0, &[symbols], last_key);
+            self.group_object(btree, heap, attrs)
+        }
+
+        /// Attributes go into a continuation block, as when they are added to a finished group.
+        fn group_object(&mut self, btree: u64, heap: u64, attrs: &[RawMessage]) -> u64 {
+            self.object(&[(MSG_SYMBOL_TABLE, le_bytes(&[btree, heap]))], attrs)
+        }
+
+        /// Fills in the superblock and writes the file.
+        fn finish(mut self, root: u64) -> TempFile {
+            let mut head = SIGNATURE.to_vec();
+            head.extend([0, 0, 0, 0, 0, 8, 8, 0]);
+            head.extend([LEAF_K as u8, 0, INTERNAL_K as u8, 0, 0, 0, 0, 0]);
+            let end = self.0.len() as u64;
+            head.extend(le_bytes(&[0, UNDEFINED, end, UNDEFINED, 0, root]));
+            self.0[..head.len()].copy_from_slice(&head);
+            TempFile::new(&self.0)
+        }
+    }
+
+    /// File in the temporary directory that is removed on drop, also when a test fails.
+    struct TempFile(PathBuf);
+
+    impl TempFile {
+        fn new(bytes: &[u8]) -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static COUNT: AtomicUsize = AtomicUsize::new(0);
+            let n = COUNT.fetch_add(1, Ordering::Relaxed);
+            let name = format!("burnup-xs-test-{}-{n}.h5", std::process::id());
+            let this = Self(std::env::temp_dir().join(name));
+            std::fs::write(&this.0, bytes).unwrap();
+            this
+        }
+
+        fn open(&self) -> Hdf5File {
+            Hdf5File::open(&self.0).unwrap()
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    const ENERGIES: [f64; 4] = [1e-5, 0.0253, 1.0, 2e7];
+
+    /// Library of one nuclide, `Test99`, with MT 102 at 300 K.
+    fn synthetic_library(xs: &[f64], threshold: i32) -> TempFile {
+        let mut b = Builder::new();
+        let grid = b.dataset(&ENERGIES, &[4], &[]);
+        let energy = b.group(&[("300K", grid)], &[]);
+        let kt = b.dataset(&[0.025852], &[], &[]);
+        let kts = b.group(&[("300K", kt)], &[]);
+        let threshold = i32_attr("threshold_idx", threshold);
+        let xs = b.dataset(xs, &[xs.len() as u64], &[threshold]);
+        let at_300k = b.group(&[("xs", xs)], &[]);
+        let capture = b.group(&[("300K", at_300k)], &[f64_attr("Q_value", 4.8e6)]);
+        let reactions = b.group(&[("reaction_102", capture)], &[]);
+        let nuclide = b.group(
+            &[("energy", energy), ("kTs", kts), ("reactions", reactions)],
+            &[
+                i32_attr("A", 99),
+                i32_attr("Z", 43),
+                i32_attr("metastable", 1),
+                f64_attr("atomic_weight_ratio", 98.15),
+            ],
+        );
+        let root = b.group(&[("Test99", nuclide)], &[]);
+        b.finish(root)
+    }
+
+    fn assert_format<T: fmt::Debug>(result: Result<T>, text: &str) {
+        match result {
+            Err(Hdf5Error::Format(msg)) if msg.contains(text) => {}
+            other => panic!("expected a format error with {text:?}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reads_a_synthetic_library() {
+        let file = synthetic_library(&[3.0, 2.0, 1.0], 1);
+        let n = EndfNuclide::open(&file.0).unwrap();
+        assert_eq!(
+            (n.name.as_str(), n.a, n.z, n.metastable, n.awr),
+            ("Test99", 99, 43, 1, 98.15)
+        );
+        assert_eq!(n.available_temperatures().unwrap(), ["300K"]);
+        assert_eq!(n.kt_ev("300K").unwrap(), 0.025852);
+        assert_eq!(n.energy_grid("300K").unwrap(), ENERGIES);
+        assert_eq!(n.list_reaction_mts().unwrap(), [102]);
+        assert_eq!(n.reaction_temperatures(102).unwrap(), ["300K"]);
+        assert_eq!(n.reaction_q_value(102).unwrap(), 4.8e6);
+        assert_eq!(
+            n.reaction_xs(102, "300K").unwrap(),
+            (1, vec![3.0, 2.0, 1.0])
+        );
+        assert_eq!(
+            n.reaction_full_grid(102, "300K").unwrap(),
+            (ENERGIES[1..].to_vec(), vec![3.0, 2.0, 1.0])
+        );
+        assert!(matches!(
+            n.reaction_xs(18, "300K"),
+            Err(Hdf5Error::NotFound(_))
+        ));
+
+        let f = file.open();
+        assert_eq!(
+            f.list_group("/Test99").unwrap(),
+            ["energy", "kTs", "reactions"]
+        );
+        assert!(matches!(
+            f.read_f64_vec("/Test99"),
+            Err(Hdf5Error::Format(_))
+        ));
+    }
+
+    #[test]
+    fn mismatched_threshold_is_a_format_error() {
+        for (points, threshold) in [(3, 5), (3, 2), (3, 0), (5, 0), (3, i32::MAX), (3, -1)] {
+            let file = synthetic_library(&vec![1.0; points], threshold);
+            let n = EndfNuclide::open(&file.0).unwrap();
+            assert_format(n.reaction_xs(102, "300K"), "threshold");
+            assert_format(n.reaction_full_grid(102, "300K"), "threshold");
+        }
+    }
+
+    #[test]
+    fn invalid_physical_values_are_format_errors() {
+        // Library in which the only occurrence of the number `old` is replaced.
+        let patched = |old: f64, new: f64| {
+            let file = synthetic_library(&[3.0, 2.0, 1.0], 1);
+            let mut bytes = std::fs::read(&file.0).unwrap();
+            let found: Vec<usize> = (0..bytes.len() - 7)
+                .filter(|&i| bytes[i..i + 8] == old.to_le_bytes())
+                .collect();
+            assert_eq!(found.len(), 1);
+            bytes[found[0]..found[0] + 8].copy_from_slice(&new.to_le_bytes());
+            std::fs::write(&file.0, bytes).unwrap();
+            file
+        };
+        // The last energy is above the next grid point, 1 eV.
+        for bad in [f64::NAN, f64::INFINITY, -1.0, 1.5] {
+            let file = patched(ENERGIES[1], bad);
+            let n = EndfNuclide::open(&file.0).unwrap();
+            assert_format(n.energy_grid("300K"), "ascending");
+            assert_format(n.reaction_full_grid(102, "300K"), "ascending");
+        }
+        for bad in [f64::NAN, f64::INFINITY, -1.0] {
+            let file = patched(0.025852, bad);
+            assert_format(EndfNuclide::open(&file.0).unwrap().kt_ev("300K"), "kT is");
+        }
+        for bad in [f64::NAN, f64::INFINITY, -1.0, 0.0] {
+            let file = patched(98.15, bad);
+            assert_format(EndfNuclide::open(&file.0), "atomic_weight_ratio is");
+        }
+    }
+
+    #[test]
+    fn shared_btree_nodes_are_rejected() {
+        let duplicate = "cyclic or duplicate B-tree node";
+        // `tree` builds the root B-tree above a symbol node with a single link.
+        let list = |tree: fn(&mut Builder, u64) -> u64| {
+            let mut b = Builder::new();
+            let object = b.dataset(&[1.0], &[1], &[]);
+            let heap = b.heap(b"\0\0\0\0\0\0\0\0x\0");
+            let symbols = b.symbols(&[(8, object)]);
+            let btree = tree(&mut b, symbols);
+            let root = b.group_object(btree, heap, &[]);
+            b.finish(root).open().list_group("/")
+        };
+        let valid = list(|b, s| {
+            let leaf = b.btree(0, &[s], 8);
+            b.btree(1, &[leaf], 8)
+        });
+        assert_eq!(valid.unwrap(), ["x"]);
+        assert_format(list(|b, s| b.btree(0, &[s, s], 8)), duplicate);
+        // Without the check this one takes 2^60 visits.
+        let doubling = list(|b, s| {
+            let leaf = b.btree(0, &[s], 8);
+            (1..=60).fold(leaf, |child, level| b.btree(level, &[child, child], 8))
+        });
+        assert_format(doubling, duplicate);
+        // Level 255 has no parent level.
+        let overflow = list(|b, s| {
+            let child = b.btree(255, &[s], 8);
+            b.btree(1, &[child], 8)
+        });
+        assert_format(overflow, "inconsistent B-tree levels");
+    }
+
+    #[test]
+    fn oversized_object_headers_are_rejected() {
+        let nil = |size: usize| (0u16, vec![0; size]);
+        // One continuation block with more messages than allowed.
+        let mut b = Builder::new();
+        let block = encode_messages(&vec![nil(0); MAX_HEADER_MESSAGES]);
+        let address = b.append(&block);
+        let link = le_bytes(&[address, block.len() as u64]);
+        let root = b.object(&[(MSG_CONTINUATION, link)], &[]);
+        assert_format(b.finish(root).open().list_group("/"), "messages");
+
+        // 2 MiB in the file, read as 32 overlapping blocks of 33 MiB in total.
+        const CHUNK: usize = 65_536;
+        let mut b = Builder::new();
+        let block = encode_messages(&vec![nil(CHUNK - 8); 32]);
+        let address = b.append(&block);
+        let links: Vec<RawMessage> = (0..32)
+            .map(|i| {
+                let skip = i * CHUNK;
+                let extent = [address + skip as u64, (block.len() - skip) as u64];
+                (MSG_CONTINUATION, le_bytes(&extent))
+            })
+            .collect();
+        let root = b.object(&links, &[]);
+        assert_format(b.finish(root).open().list_group("/"), "larger than");
+    }
+
+    #[test]
+    fn link_names_are_bounded() {
+        let list = |names: &[u8]| {
+            let mut b = Builder::new();
+            let object = b.dataset(&[1.0], &[1], &[]);
+            let heap = b.heap(names);
+            let symbols = b.symbols(&[(0, object)]);
+            let btree = b.btree(0, &[symbols], 0);
+            let root = b.group_object(btree, heap, &[]);
+            b.finish(root).open().list_group("/")
+        };
+        let mut names = vec![b'x'; MAX_LINK_NAME_BYTES];
+        names.push(0);
+        assert_eq!(list(&names).unwrap()[0].len(), MAX_LINK_NAME_BYTES);
+        names.insert(0, b'x');
+        assert_format(list(&names), "link name");
+        assert_format(list(b"noend123"), "link name"); // no NUL before the heap ends
     }
 }

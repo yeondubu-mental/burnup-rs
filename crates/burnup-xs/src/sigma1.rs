@@ -202,10 +202,14 @@ pub enum LowEnergyExtrapolation {
     OneOverV,
 }
 
+/// Largest effective window: `exp(-t^2)` underflows to zero beyond it.
+const MAX_WINDOW_HALF_WIDTH: f64 = 28.0;
+
 /// Settings of [`broaden_onto_grid`].
 #[derive(Debug, Clone, Copy)]
 pub struct Sigma1Config {
     /// Contributions with `|x - y|` above this are dropped; `exp(-6.5^2)` is about 4e-19.
+    /// Values above 28 act as 28, where `exp(-28^2)` is already zero in `f64`.
     pub window_half_width: f64,
     /// Cross section below the first tabulated energy.
     pub low_energy_extrapolation: LowEnergyExtrapolation,
@@ -226,11 +230,14 @@ impl Default for Sigma1Config {
 /// Above the last point the cross section is constant, below the first it follows
 /// `config.low_energy_extrapolation`. `delta_kt_ev` is `k (T2 - T1)` in eV; if it is not
 /// positive, the input is only interpolated. Output energies may be in any order, but sorted
-/// ones are faster. Non-positive output energies give NaN, because the integral diverges there.
+/// ones are faster. Output energies that are not finite and positive give NaN, whatever the
+/// sign of `delta_kt_ev`, because the integral diverges at zero.
 ///
 /// # Panics
 ///
-/// If the input is empty or its lengths differ, or if `awr` or the window is not positive.
+/// If the input is empty or its lengths differ, if `e_in` is not finite, non-negative and
+/// ascending, if `awr` or the window is not finite and positive, or if `delta_kt_ev` is not
+/// finite.
 pub fn broaden_onto_grid(
     e_in: &[f64],
     xs_in: &[f64],
@@ -241,15 +248,39 @@ pub fn broaden_onto_grid(
 ) -> Vec<f64> {
     assert_eq!(e_in.len(), xs_in.len(), "energy and cross-section lengths");
     assert!(!e_in.is_empty(), "empty cross-section table");
-    assert!(awr > 0.0, "atomic weight ratio must be positive");
-    assert!(config.window_half_width > 0.0, "window must be positive");
-    debug_assert!(e_in.windows(2).all(|w| w[0] <= w[1]), "unsorted input grid");
+    assert!(
+        e_in.iter().all(|e| e.is_finite() && *e >= 0.0),
+        "input energies must be finite and non-negative"
+    );
+    assert!(
+        e_in.windows(2).all(|w| w[0] <= w[1]),
+        "input energies must be ascending"
+    );
+    assert!(
+        awr.is_finite() && awr > 0.0,
+        "atomic weight ratio must be finite and positive"
+    );
+    assert!(delta_kt_ev.is_finite(), "delta_kt_ev must be finite");
+    assert!(
+        config.window_half_width.is_finite() && config.window_half_width > 0.0,
+        "window must be finite and positive"
+    );
+    let config = Sigma1Config {
+        window_half_width: config.window_half_width.min(MAX_WINDOW_HALF_WIDTH),
+        ..config
+    };
 
     if delta_kt_ev <= 0.0 {
         let low = config.low_energy_extrapolation;
         return e_out
             .iter()
-            .map(|&e| interpolate(e_in, xs_in, low, e))
+            .map(|&e| {
+                if is_valid_output(e) {
+                    interpolate(e_in, xs_in, low, e)
+                } else {
+                    f64::NAN
+                }
+            })
             .collect();
     }
     let alpha = awr / delta_kt_ev;
@@ -271,6 +302,10 @@ pub fn broaden_onto_grid(
         out[i] = v;
     }
     out
+}
+
+fn is_valid_output(e: f64) -> bool {
+    e.is_finite() && e > 0.0
 }
 
 fn interpolate(e: &[f64], xs: &[f64], low: LowEnergyExtrapolation, at: f64) -> f64 {
@@ -311,17 +346,18 @@ impl Table<'_> {
         }
         // Work per point varies strongly with energy, so hand out more chunks than threads.
         let size = e_out.len().div_ceil(threads * 8);
-        let jobs = std::sync::Mutex::new(e_out.chunks(size).zip(out.chunks_mut(size)));
-        std::thread::scope(|scope| {
-            for _ in 0..threads {
-                scope.spawn(|| loop {
-                    let job = jobs.lock().expect("job queue").next();
-                    let Some((e, out)) = job else { break };
-                    self.broaden_chunk(e, out);
-                });
-            }
-        });
-        drop(jobs);
+        {
+            let jobs = std::sync::Mutex::new(e_out.chunks(size).zip(out.chunks_mut(size)));
+            std::thread::scope(|scope| {
+                for _ in 0..threads {
+                    scope.spawn(|| loop {
+                        let job = jobs.lock().expect("job queue").next();
+                        let Some((e, out)) = job else { break };
+                        self.broaden_chunk(e, out);
+                    });
+                }
+            });
+        }
         out
     }
 
@@ -332,7 +368,7 @@ impl Table<'_> {
         let mut first = self.x.partition_point(|&x| x <= start - w);
         let mut end = first;
         for (&e, out) in e_out.iter().zip(out) {
-            if e.is_nan() || e <= 0.0 {
+            if !is_valid_output(e) {
                 *out = f64::NAN;
                 continue;
             }
@@ -814,5 +850,95 @@ mod tests {
             assert!(stored < 1e-4, "{label}: {stored:e}");
             assert!(same < 1e-6, "{label}: {same:e}");
         }
+    }
+
+    #[test]
+    fn huge_window_terminates_and_matches_the_default() {
+        let e_in = log_grid(1e-5, 1.0, 50);
+        let xs: Vec<f64> = e_in.iter().map(|e| 3.0 / e.sqrt()).collect();
+        // y = sqrt(AWR E / kT) is 0.3 to 0.97 for the first three points and 97 for the last.
+        let e_out = [1e-5, 3e-5, 1e-4, 1.0];
+        assert!((AWR * e_out[2] / 0.0253).sqrt() < 1.0);
+        for extrapolation in [
+            LowEnergyExtrapolation::Constant,
+            LowEnergyExtrapolation::OneOverV,
+        ] {
+            let broaden = |window_half_width| {
+                let config = Sigma1Config {
+                    window_half_width,
+                    low_energy_extrapolation: extrapolation,
+                };
+                broaden_onto_grid(&e_in, &xs, AWR, 0.0253, &e_out, config)
+            };
+            let huge = broaden(1e300);
+            assert_eq!(huge, broaden(28.0));
+            let err = max_rel(&huge, &broaden(6.5));
+            assert!(err < 1e-12, "{err:e}");
+        }
+    }
+
+    #[test]
+    fn invalid_output_energies_give_nan_at_any_temperature_change() {
+        let out = [
+            0.0,
+            -0.0,
+            -1.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            1.5,
+        ];
+        for config in [Sigma1Config::default(), ONE_OVER_V] {
+            for delta_kt in [0.0, -1.0, 0.0253] {
+                let got =
+                    broaden_onto_grid(&[1.0, 2.0], &[10.0, 20.0], AWR, delta_kt, &out, config);
+                assert!(got[..6].iter().all(|v| v.is_nan()), "{delta_kt}: {got:?}");
+                assert!(got[6].is_finite());
+            }
+        }
+    }
+
+    fn broaden_pair(e_in: [f64; 2], awr: f64, delta_kt: f64, window_half_width: f64) {
+        let config = Sigma1Config {
+            window_half_width,
+            ..Sigma1Config::default()
+        };
+        broaden_onto_grid(&e_in, &[1.0, 1.0], awr, delta_kt, &[1.0], config);
+    }
+
+    #[test]
+    #[should_panic(expected = "finite and non-negative")]
+    fn negative_input_energy_panics() {
+        broaden_pair([-1.0, 2.0], AWR, 0.0253, 6.5);
+    }
+
+    #[test]
+    #[should_panic(expected = "finite and non-negative")]
+    fn infinite_input_energy_panics() {
+        broaden_pair([1.0, f64::INFINITY], AWR, 0.0253, 6.5);
+    }
+
+    #[test]
+    #[should_panic(expected = "ascending")]
+    fn unsorted_input_energies_panic() {
+        broaden_pair([2.0, 1.0], AWR, 0.0253, 6.5);
+    }
+
+    #[test]
+    #[should_panic(expected = "delta_kt_ev must be finite")]
+    fn nan_temperature_change_panics() {
+        broaden_pair([1.0, 2.0], AWR, f64::NAN, 6.5);
+    }
+
+    #[test]
+    #[should_panic(expected = "atomic weight ratio")]
+    fn infinite_weight_ratio_panics() {
+        broaden_pair([1.0, 2.0], f64::INFINITY, 0.0253, 6.5);
+    }
+
+    #[test]
+    #[should_panic(expected = "window must be")]
+    fn infinite_window_panics() {
+        broaden_pair([1.0, 2.0], AWR, 0.0253, f64::INFINITY);
     }
 }

@@ -150,7 +150,7 @@ impl CramSolver {
         check_system(a, dt)?;
         check_composition(a.nrows, n0, substeps)?;
         if dt == 0.0 {
-            return Ok(n0.to_vec());
+            return check_finite(n0.to_vec());
         }
         self.prepare(a, dt / substeps as f64)?.apply(n0, substeps)
     }
@@ -167,11 +167,13 @@ pub struct PreparedCram {
 
 impl PreparedCram {
     /// Advances `n0` by `substeps` steps of the prepared length.
+    ///
+    /// A result that is not finite, from overflow or a non-finite `n0`, is an error.
     pub fn apply(&self, n0: &[f64], substeps: usize) -> Result<Vec<f64>, SolverError> {
         check_composition(self.dim, n0, substeps)?;
         let mut y = n0.to_vec();
         if self.factors.is_empty() {
-            return Ok(y);
+            return check_finite(y);
         }
         let alpha0 = self.order.alpha0();
         for _ in 0..substeps {
@@ -185,7 +187,7 @@ impl PreparedCram {
                 *yi *= alpha0;
             }
         }
-        Ok(y)
+        check_finite(y)
     }
 
     /// Number of nuclides.
@@ -240,6 +242,16 @@ fn check_composition(dim: usize, n0: &[f64], substeps: usize) -> Result<(), Solv
         ));
     }
     Ok(())
+}
+
+fn check_finite(y: Vec<f64>) -> Result<Vec<f64>, SolverError> {
+    match y.iter().position(|v| !v.is_finite()) {
+        Some(i) => Err(SolverError::InvalidInput(format!(
+            "resulting amount of nuclide {i} is not finite ({})",
+            y[i]
+        ))),
+        None => Ok(y),
+    }
 }
 
 #[cfg(test)]
@@ -477,5 +489,24 @@ mod tests {
             prepared.apply(&[1.0; 3], 1),
             Err(SolverError::DimensionMismatch)
         );
+    }
+
+    #[test]
+    fn non_finite_results_are_rejected() {
+        let a = chain(&[1.0, 0.0]);
+        for order in ORDERS {
+            let solver = CramSolver::new(order);
+            // f64::MAX overflows inside the solve; the others are not finite to begin with.
+            for bad in [f64::MAX, f64::INFINITY, f64::NAN] {
+                assert!(matches!(
+                    solver.solve(&a, &[bad, 0.0], 1.0, 1),
+                    Err(SolverError::InvalidInput(_))
+                ));
+            }
+            assert!(matches!(
+                solver.solve(&a, &[f64::NAN, 0.0], 0.0, 1),
+                Err(SolverError::InvalidInput(_))
+            ));
+        }
     }
 }

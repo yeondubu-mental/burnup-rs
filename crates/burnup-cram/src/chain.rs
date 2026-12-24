@@ -120,9 +120,15 @@ pub struct DepletionChain {
 }
 
 impl DepletionChain {
-    /// Parses an OpenMC depletion chain document.
+    /// Parses an OpenMC depletion chain document, which must define at least one nuclide.
     pub fn from_xml_str(xml: &str) -> Result<Self, ChainError> {
         let root = parse_document(xml)?;
+        if root.name != "depletion_chain" {
+            return Err(ChainError::XmlParse(format!(
+                "root element is <{}>, expected <depletion_chain>",
+                root.name
+            )));
+        }
         let mut nuclides = Vec::new();
         let mut index_map = HashMap::new();
         let mut reaction_types: Vec<String> = Vec::new();
@@ -141,6 +147,12 @@ impl DepletionChain {
                 )));
             }
             nuclides.push(nuc);
+        }
+
+        if nuclides.is_empty() {
+            return Err(ChainError::XmlParse(
+                "<depletion_chain> has no <nuclide>".to_string(),
+            ));
         }
 
         resolve_borrowed_yields(&mut nuclides, &index_map)?;
@@ -260,8 +272,11 @@ fn check_decay_targets(
 fn parse_nuclide(elem: &Element<'_>) -> Result<NuclideData, ChainError> {
     let name = elem.required("name", "<nuclide>")?.to_string();
     let half_life = elem.number("half_life", &name)?;
-    if half_life.is_some_and(|hl| hl < 0.0) {
-        return Err(ChainError::XmlParse(format!("{name}: negative half_life")));
+    // Stable nuclides omit the attribute; zero would mean an infinite decay constant.
+    if let Some(hl) = half_life.filter(|hl| !hl.is_finite() || *hl <= 0.0) {
+        return Err(ChainError::XmlParse(format!(
+            "{name}: half_life must be finite and positive, got {hl}"
+        )));
     }
 
     let mut nuc = NuclideData {
@@ -367,6 +382,10 @@ fn parse_number(token: &str, context: &str) -> Result<f64, ChainError> {
 // ---------------------------------------------------------------------------
 // Minimal XML reader
 // ---------------------------------------------------------------------------
+
+/// Deepest accepted element nesting. Elements are dropped recursively, so unbounded nesting
+/// could overflow the stack; depletion chains need fewer than ten levels.
+const MAX_XML_DEPTH: usize = 64;
 
 /// XML element whose strings borrow from the document where possible.
 struct Element<'a> {
@@ -587,6 +606,11 @@ fn parse_document(xml: &str) -> Result<Element<'_>, ChainError> {
                 None => return Err(cur.error(format!("unexpected closing tag </{name}>"))),
             }
         } else if cur.eat("<") {
+            if open.len() >= MAX_XML_DEPTH {
+                return Err(cur.error(format!(
+                    "elements are nested deeper than {MAX_XML_DEPTH} levels"
+                )));
+            }
             let (elem, self_closing) = cur.take_start_tag()?;
             if self_closing {
                 Some(elem)
@@ -726,19 +750,19 @@ mod tests {
 
     #[test]
     fn reports_unresolved_references() {
-        let missing = r#"<c><nuclide name="A"><neutron_fission_yields parent="B"/></nuclide></c>"#;
+        let missing = r#"<depletion_chain><nuclide name="A"><neutron_fission_yields parent="B"/></nuclide></depletion_chain>"#;
         assert!(matches!(
             parse_error(missing),
             ChainError::MissingFpyParent { nuclide, parent } if nuclide == "A" && parent == "B"
         ));
-        let cycle = r#"<c><nuclide name="A"><neutron_fission_yields parent="B"/></nuclide>
-            <nuclide name="B"><neutron_fission_yields parent="A"/></nuclide></c>"#;
+        let cycle = r#"<depletion_chain><nuclide name="A"><neutron_fission_yields parent="B"/></nuclide>
+            <nuclide name="B"><neutron_fission_yields parent="A"/></nuclide></depletion_chain>"#;
         assert!(matches!(
             parse_error(cycle),
             ChainError::MissingFpyParent { .. }
         ));
-        let target = r#"<c><nuclide name="A" half_life="1">
-            <decay type="beta-" target="B" branching_ratio="1"/></nuclide></c>"#;
+        let target = r#"<depletion_chain><nuclide name="A" half_life="1">
+            <decay type="beta-" target="B" branching_ratio="1"/></nuclide></depletion_chain>"#;
         assert!(matches!(
             parse_error(target),
             ChainError::MissingTarget { nuclide, target } if nuclide == "A" && target == "B"
@@ -747,31 +771,62 @@ mod tests {
 
     #[test]
     fn rejects_malformed_documents() {
-        for xml in [
-            "",
-            "<c>",
-            "<c></d>",
-            "</c>",
-            "<c/><c/>",
-            "text<c/>",
-            "<c><!-- open</c>",
-            "<c a=1/>",
-            "<c a='1' a='2'/>",
-            "<c>&bogus;</c>",
-            r#"<c><nuclide/></c>"#,
-            r#"<c><nuclide name="A" half_life="soon"/></c>"#,
-            r#"<c><nuclide name="A" half_life="-1"/></c>"#,
-            r#"<c><nuclide name="A"/><nuclide name="A"/></c>"#,
-            r#"<c><nuclide name="A"><decay type="beta-"/></nuclide></c>"#,
-            r#"<c><nuclide name="A"><neutron_fission_yields><fission_yields energy="1">
-               <products>X Y</products><data>1</data></fission_yields>
-               </neutron_fission_yields></nuclide></c>"#,
-            r#"<c><nuclide name="A"><neutron_fission_yields><energies>1 2</energies>
-               <fission_yields energy="1"><products>X</products><data>1</data></fission_yields>
-               </neutron_fission_yields></nuclide></c>"#,
+        // The reason is checked too: several of these would also fail as empty chains.
+        for (xml, reason) in [
+            ("", "no root element"),
+            ("<depletion_chain>", "never closed"),
+            ("<depletion_chain></d>", "closed by </d>"),
+            ("</depletion_chain>", "unexpected closing tag"),
+            (
+                "<depletion_chain/><depletion_chain/>",
+                "more than one root element",
+            ),
+            ("text<depletion_chain/>", "outside the root element"),
+            (
+                "<depletion_chain><!-- open</depletion_chain>",
+                "before end of document",
+            ),
+            ("<depletion_chain a=1/>", "not quoted"),
+            ("<depletion_chain a='1' a='2'/>", "duplicate attribute"),
+            (
+                "<depletion_chain>&bogus;</depletion_chain>",
+                "unknown entity",
+            ),
+            (
+                r#"<depletion_chain><nuclide/></depletion_chain>"#,
+                r#"missing attribute "name""#,
+            ),
+            (
+                r#"<depletion_chain><nuclide name="A" half_life="soon"/></depletion_chain>"#,
+                "invalid number",
+            ),
+            (
+                r#"<depletion_chain><nuclide name="A"></depletion_chain>"#,
+                "<nuclide> closed by",
+            ),
+            (
+                r#"<depletion_chain><nuclide name="A"/><nuclide name="A"/></depletion_chain>"#,
+                "duplicate nuclide A",
+            ),
+            (
+                r#"<depletion_chain><nuclide name="A"><decay type="beta-"/></nuclide></depletion_chain>"#,
+                r#"missing attribute "branching_ratio""#,
+            ),
+            (
+                r#"<depletion_chain><nuclide name="A"><neutron_fission_yields><fission_yields energy="1">
+                   <products>X Y</products><data>1</data></fission_yields>
+                   </neutron_fission_yields></nuclide></depletion_chain>"#,
+                "2 fission products but 1 yields",
+            ),
+            (
+                r#"<depletion_chain><nuclide name="A"><neutron_fission_yields><energies>1 2</energies>
+                   <fission_yields energy="1"><products>X</products><data>1</data></fission_yields>
+                   </neutron_fission_yields></nuclide></depletion_chain>"#,
+                "<energies> does not match",
+            ),
         ] {
             assert!(
-                matches!(parse_error(xml), ChainError::XmlParse(_)),
+                matches!(parse_error(xml), ChainError::XmlParse(msg) if msg.contains(reason)),
                 "{xml:?}"
             );
         }
@@ -779,7 +834,7 @@ mod tests {
 
     #[test]
     fn decodes_entities_and_quoted_angle_brackets() {
-        let xml = r#"<c><nuclide name="A&amp;&#66;&#x43;>"/></c>"#;
+        let xml = r#"<depletion_chain><nuclide name="A&amp;&#66;&#x43;>"/></depletion_chain>"#;
         let chain = DepletionChain::from_xml_str(xml).unwrap();
         assert_eq!(chain.nuclides[0].name, "A&BC>");
     }
@@ -818,5 +873,71 @@ mod tests {
                 "fission"
             ]
         );
+    }
+
+    #[test]
+    fn rejects_deep_nesting() {
+        let nested = |levels: usize| {
+            format!(
+                "<depletion_chain><nuclide name='A'/>{}{}</depletion_chain>",
+                "<x>".repeat(levels),
+                "</x>".repeat(levels)
+            )
+        };
+        // The root element is the first level.
+        assert!(DepletionChain::from_xml_str(&nested(MAX_XML_DEPTH - 1)).is_ok());
+        for levels in [MAX_XML_DEPTH, 200_000] {
+            assert!(matches!(
+                parse_error(&nested(levels)),
+                ChainError::XmlParse(msg) if msg.contains("nested deeper")
+            ));
+        }
+        // Never closed: the open elements must not pile up either.
+        assert!(matches!(
+            parse_error(&"<depletion_chain>".repeat(200_000)),
+            ChainError::XmlParse(msg) if msg.contains("nested deeper")
+        ));
+    }
+
+    #[test]
+    fn rejects_documents_that_are_not_chains() {
+        for xml in [
+            r#"<materials><nuclide name="A"/></materials>"#,
+            r#"<x><depletion_chain><nuclide name="A"/></depletion_chain></x>"#,
+        ] {
+            assert!(matches!(
+                parse_error(xml),
+                ChainError::XmlParse(msg) if msg.contains("expected <depletion_chain>")
+            ));
+        }
+        for xml in [
+            "<depletion_chain/>",
+            "<depletion_chain></depletion_chain>",
+            "<depletion_chain><other/></depletion_chain>",
+        ] {
+            assert!(matches!(
+                parse_error(xml),
+                ChainError::XmlParse(msg) if msg.contains("no <nuclide>")
+            ));
+        }
+    }
+
+    #[test]
+    fn rejects_half_lives_that_are_not_positive_and_finite() {
+        for value in ["0", "0.0", "-0.0", "-1", "NaN", "inf", "-inf", "1e999"] {
+            let xml = format!(
+                r#"<depletion_chain><nuclide name="A" half_life="{value}"/></depletion_chain>"#
+            );
+            // NaN is not accepted as a number anywhere in the document.
+            let reason = if value == "NaN" {
+                "invalid number"
+            } else {
+                "half_life must be"
+            };
+            assert!(
+                matches!(parse_error(&xml), ChainError::XmlParse(msg) if msg.contains(reason)),
+                "{value}"
+            );
+        }
     }
 }

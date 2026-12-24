@@ -1,11 +1,13 @@
 use std::env;
+use std::fmt::Display;
 use std::fs;
 use std::path::Path;
 use std::process;
 use std::time::Instant;
 
 use burnup_cram::{
-    compute_metrics, CramOrder, CramSolver, CscMatrix, DepletionChain, ReactionRates, JOULE_PER_EV,
+    compute_metrics, CramOrder, CramSolver, CscMatrix, DepletionChain, ReactionRates, SolverError,
+    JOULE_PER_EV,
 };
 use burnup_xs::{
     broaden_onto_grid, collapse_multigroup, collapse_one_group, erf_f64, sm149_shutdown_analytical,
@@ -21,11 +23,14 @@ USAGE:
   burnup decay --chain <xml> --init <tsv> --dt <sec> [--order <16|48>] [--substeps <N>]
   burnup run --chain <xml> --order <16|48> --dt <sec> [--substeps <N>] --init <tsv> [--rates <tsv>]
   burnup deplete --chain <xml> --micro-xs <tsv> --init <tsv> --integrator <predictor|cecm|cf4> --order <16|48> [--substeps <N>] --steps <dt:power_w,...>
-  burnup broaden --h5 <file.h5> --mt <MT> --from <T1> --to <T2> [--e-lo <eV>] [--e-hi <eV>]
+  burnup broaden --h5 <file.h5> --mt <MT> --from <T1> --to <T2> [--e-lo <eV>] [--e-hi <eV>] [--full-grid]
   burnup scenarios --chain <xml> --h5-dir <neutron_dir> [--temp <T>]
   burnup verify [--chain <xml>] [--h5-dir <neutron_dir>]
   burnup bench [--chain <xml>] [--rates <tsv>] [--order <16|48>] [--dt <sec>] [--substeps <N>] [--iters <K>]
   burnup matrix-dump --chain <xml> [--rates <tsv>]
+
+`broaden` needs T2 above T1. It compares with the library data at T2 from --e-lo (default
+1.0 eV) to --e-hi (default 100.0 eV), or on the whole energy grid with --full-grid.
 
 `verify` and `bench` need no data files. Without --chain, `bench` uses a synthetic
 228-nuclide matrix. Without --order, it runs both CRAM-16 and CRAM-48.";
@@ -33,29 +38,61 @@ USAGE:
 const HOUR: f64 = 3600.0;
 const DAY: f64 = 24.0 * HOUR;
 
-fn usage() -> ! {
-    eprintln!("{USAGE}");
-    process::exit(2);
+/// Prints an error and exits: code 2 for a wrong command line, 1 for everything else.
+fn fail(code: i32, message: impl Display) -> ! {
+    eprintln!("{message}");
+    process::exit(code);
 }
 
+fn usage() -> ! {
+    fail(2, USAGE)
+}
+
+/// Exits unless `args` consists of the given flags, each used at most once and
+/// each value flag followed by its value.
+fn validate_flags(args: &[String], value_flags: &[&str], bool_flags: &[&str]) {
+    if let Err(message) = check_flags(args, value_flags, bool_flags) {
+        fail(2, message);
+    }
+}
+
+fn check_flags(args: &[String], value_flags: &[&str], bool_flags: &[&str]) -> Result<(), String> {
+    let mut seen: Vec<&str> = Vec::new();
+    let mut rest = args.iter().map(String::as_str);
+    while let Some(arg) = rest.next() {
+        if value_flags.contains(&arg) {
+            // No valid value starts with `--`, so that is already the next flag.
+            if rest
+                .next()
+                .is_none_or(|value| value.is_empty() || value.starts_with("--"))
+            {
+                return Err(format!("Missing value for flag: {arg}"));
+            }
+        } else if !bool_flags.contains(&arg) {
+            let problem = if arg.starts_with('-') {
+                "Unknown flag"
+            } else {
+                "Unexpected argument"
+            };
+            let known = [value_flags, bool_flags].concat().join(", ");
+            return Err(format!("{problem}: {arg} (this command takes {known})"));
+        }
+        if seen.contains(&arg) {
+            return Err(format!("Flag given more than once: {arg}"));
+        }
+        seen.push(arg);
+    }
+    Ok(())
+}
+
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|a| a == flag)
+}
+
+/// Value of an optional flag; `validate_flags` has checked that there is one.
 fn get_arg(args: &[String], flag: &str) -> Option<String> {
     let i = args.iter().position(|a| a == flag)?;
-    let value = args.get(i + 1).cloned();
-    if value.is_none() {
-        eprintln!("Missing value for flag: {flag}");
-        process::exit(2);
-    }
-    value
-}
-
-/// Parsed value of an optional flag.
-fn parse_arg<T: std::str::FromStr>(args: &[String], flag: &str) -> Option<T> {
-    get_arg(args, flag).map(|s| {
-        s.parse().unwrap_or_else(|_| {
-            eprintln!("Invalid {flag} value: {s}");
-            process::exit(2);
-        })
-    })
+    args.get(i + 1).cloned()
 }
 
 fn require_arg(args: &[String], flag: &str) -> String {
@@ -65,14 +102,46 @@ fn require_arg(args: &[String], flag: &str) -> String {
     })
 }
 
+/// Parsed value of an optional flag. Exits unless it satisfies `valid`.
+fn parse_arg<T: std::str::FromStr>(
+    args: &[String],
+    flag: &str,
+    expected: &str,
+    valid: impl FnOnce(&T) -> bool,
+) -> Option<T> {
+    get_arg(args, flag).map(|s| {
+        s.parse().ok().filter(valid).unwrap_or_else(|| {
+            fail(
+                2,
+                format!("Invalid {flag} value: {s} (expected {expected})"),
+            )
+        })
+    })
+}
+
+/// Optional time or energy.
+fn parse_quantity(args: &[String], flag: &str) -> Option<f64> {
+    parse_arg(args, flag, "a finite number >= 0", is_quantity)
+}
+
+/// Optional number of repetitions.
+fn parse_count(args: &[String], flag: &str) -> Option<usize> {
+    parse_arg(args, flag, "a positive integer", |n| *n > 0)
+}
+
+/// Whether `v` can be a time, energy, power, reaction rate or cross section.
+fn is_quantity(v: &f64) -> bool {
+    v.is_finite() && *v >= 0.0
+}
+
 fn parse_order(s: &str) -> CramOrder {
     match s {
         "16" | "cram16" | "CRAM16" => CramOrder::Cram16,
         "48" | "cram48" | "CRAM48" => CramOrder::Cram48,
-        other => {
-            eprintln!("Unsupported CRAM order '{other}' (expected 16 or 48)");
-            process::exit(2);
-        }
+        other => fail(
+            2,
+            format!("Unsupported CRAM order '{other}' (expected 16 or 48)"),
+        ),
     }
 }
 
@@ -81,114 +150,126 @@ fn parse_integrator(s: &str) -> TimeIntegrator {
         "predictor" => TimeIntegrator::Predictor,
         "cecm" | "ce-cm" => TimeIntegrator::CeCm,
         "cf4" => TimeIntegrator::Cf4,
-        other => {
-            eprintln!("Unsupported integrator '{other}' (expected predictor, cecm, cf4)");
-            process::exit(2);
+        other => fail(
+            2,
+            format!("Unsupported integrator '{other}' (expected predictor, cecm, cf4)"),
+        ),
+    }
+}
+
+/// Parses constant-power steps written as `dt:power_w,...`.
+fn parse_steps(spec: &str) -> Result<Vec<DepletionStep>, String> {
+    let quantity = |text: &str| text.parse().ok().filter(is_quantity);
+    spec.split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(|item| {
+            item.split_once(':')
+                .and_then(|(dt, power_w)| {
+                    Some(DepletionStep {
+                        dt: quantity(dt)?,
+                        mode: NormalizationMode::ConstantPower {
+                            power_w: quantity(power_w)?,
+                        },
+                    })
+                })
+                .ok_or_else(|| {
+                    format!("Invalid step '{item}' (expected dt:power_w, both finite and >= 0)")
+                })
+        })
+        .collect()
+}
+
+fn read_input(what: &str, path: &str) -> String {
+    fs::read_to_string(path)
+        .unwrap_or_else(|e| fail(1, format!("Failed to read {what} file '{path}': {e}")))
+}
+
+/// Numbered lines of an input file without blank lines and `#` comments.
+fn data_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    text.lines()
+        .enumerate()
+        .map(|(i, line)| (i + 1, line.trim()))
+        .filter(|(_, line)| !line.is_empty() && !line.starts_with('#'))
+}
+
+/// Parses `nuclide atoms` lines into an inventory in chain order; repeated
+/// nuclides add up. Atoms may be negative, as in CRAM results for trace nuclides.
+fn parse_inventory(chain: &DepletionChain, text: &str) -> Result<Vec<f64>, String> {
+    let mut n0 = vec![0.0_f64; chain.len()];
+    for (lineno, line) in data_lines(text) {
+        let mut columns = line.split_whitespace();
+        let name = columns.next().unwrap_or_default();
+        let atoms: f64 = columns
+            .next()
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(|| format!("line {lineno}: expected `nuclide atoms`, got: {line}"))?;
+        let idx = chain
+            .nuclide_index(name)
+            .ok_or_else(|| format!("line {lineno}: nuclide '{name}' is not in the chain"))?;
+        n0[idx] += atoms;
+        if !n0[idx].is_finite() {
+            return Err(format!("line {lineno}: atoms of {name} are not finite"));
         }
     }
+    Ok(n0)
+}
+
+/// Line number, nuclide, reaction type and value.
+type ReactionRow<'a> = (usize, &'a str, &'a str, f64);
+
+/// Parses `nuclide reaction value` lines.
+fn parse_reactions(text: &str) -> Result<Vec<ReactionRow<'_>>, String> {
+    data_lines(text)
+        .map(|(lineno, line)| {
+            let mut columns = line.split_whitespace();
+            let mut row = || {
+                let (nuclide, reaction) = (columns.next()?, columns.next()?);
+                let value = columns.next()?.parse().ok().filter(is_quantity)?;
+                Some((lineno, nuclide, reaction, value))
+            };
+            row().ok_or_else(|| {
+                format!("line {lineno}: expected `nuclide reaction value` with a finite value >= 0, got: {line}")
+            })
+        })
+        .collect()
 }
 
 fn load_init_vector(chain: &DepletionChain, path: &str) -> Vec<f64> {
-    let text = fs::read_to_string(path).unwrap_or_else(|e| {
-        eprintln!("Failed to read init file '{path}': {e}");
-        process::exit(1);
-    });
-    let mut n0 = vec![0.0_f64; chain.len()];
-    for (lineno, line) in text.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let mut parts = line.split_whitespace();
-        let name = parts.next().unwrap_or_else(|| {
-            eprintln!("Malformed init line {}: {line}", lineno + 1);
-            process::exit(1);
-        });
-        let val: f64 = parts
-            .next()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or_else(|| {
-                eprintln!(
-                    "Malformed numeric value on init line {}: {line}",
-                    lineno + 1
-                );
-                process::exit(1);
-            });
-        let idx = chain.nuclide_index(name).unwrap_or_else(|| {
-            eprintln!("Nuclide '{name}' not found in chain (line {})", lineno + 1);
-            process::exit(1);
-        });
-        n0[idx] += val;
-    }
-    n0
+    parse_inventory(chain, &read_input("init", path))
+        .unwrap_or_else(|e| fail(1, format!("Invalid init file '{path}', {e}")))
 }
 
-fn load_rates(chain: &DepletionChain, path: &str) -> ReactionRates {
-    let text = fs::read_to_string(path).unwrap_or_else(|e| {
-        eprintln!("Failed to read rates file '{path}': {e}");
-        process::exit(1);
-    });
-    let mut rates = ReactionRates::new(chain);
-    for (lineno, line) in text.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let mut parts = line.split_whitespace();
-        let nuc = parts.next().unwrap_or_else(|| {
-            eprintln!("Malformed rates line {}: {line}", lineno + 1);
-            process::exit(1);
-        });
-        let rx = parts.next().unwrap_or_else(|| {
-            eprintln!("Malformed rates line {}: {line}", lineno + 1);
-            process::exit(1);
-        });
-        let val: f64 = parts
-            .next()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or_else(|| {
-                eprintln!("Malformed numeric rate on line {}: {line}", lineno + 1);
-                process::exit(1);
-            });
-        if !rates.set(nuc, rx, val) {
+/// Reads a table of reaction values and passes its entries to `set`, which returns
+/// `false` if the chain does not have the nuclide or the reaction type.
+fn load_reactions(what: &str, path: &str, mut set: impl FnMut(&str, &str, f64) -> bool) {
+    let text = read_input(what, path);
+    let rows = parse_reactions(&text)
+        .unwrap_or_else(|e| fail(1, format!("Invalid {what} file '{path}', {e}")));
+    for (lineno, nuclide, reaction, value) in rows {
+        if !set(nuclide, reaction, value) {
             eprintln!(
-                "Warning: ignored unknown nuclide/reaction ({nuc}, {rx}) on line {}",
-                lineno + 1
+                "Warning: ignored unknown nuclide/reaction ({nuclide}, {reaction}) on line {lineno} of {what} file '{path}'"
             );
         }
     }
+}
+
+fn load_rates(chain: &DepletionChain, path: &str) -> ReactionRates {
+    let mut rates = ReactionRates::new(chain);
+    load_reactions("rates", path, |nuclide, reaction, rate| {
+        rates.set(nuclide, reaction, rate)
+    });
     rates
 }
 
-fn load_micro_xs(path: &str) -> MicroXsLibrary {
-    let text = fs::read_to_string(path).unwrap_or_else(|e| {
-        eprintln!("Failed to read micro-xs file '{path}': {e}");
-        process::exit(1);
-    });
+fn load_micro_xs(chain: &DepletionChain, path: &str) -> MicroXsLibrary {
     let mut lib = MicroXsLibrary::new();
-    for (lineno, line) in text.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let mut parts = line.split_whitespace();
-        let nuc = parts.next().unwrap_or_else(|| {
-            eprintln!("Malformed micro-xs line {}: {line}", lineno + 1);
-            process::exit(1);
-        });
-        let rx = parts.next().unwrap_or_else(|| {
-            eprintln!("Malformed micro-xs line {}: {line}", lineno + 1);
-            process::exit(1);
-        });
-        let val: f64 = parts
-            .next()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or_else(|| {
-                eprintln!("Malformed numeric xs on line {}: {line}", lineno + 1);
-                process::exit(1);
-            });
-        lib.set(nuc, rx, val);
-    }
+    load_reactions("micro-xs", path, |nuclide, reaction, sigma_barns| {
+        lib.set(nuclide, reaction, sigma_barns);
+        chain.nuclide_index(nuclide).is_some()
+            && chain.reaction_types.iter().any(|known| known == reaction)
+    });
     lib
 }
 
@@ -201,6 +282,7 @@ fn json_escape(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            '\0'..='\x1f' => out.push_str(&format!("\\u{:04x}", u32::from(c))),
             _ => out.push(c),
         }
     }
@@ -216,18 +298,9 @@ fn json_f64(v: f64) -> String {
 }
 
 fn cmd_matrix_dump(args: &[String]) {
-    let chain_path = require_arg(args, "--chain");
-    let chain = DepletionChain::from_xml_file(&chain_path).unwrap_or_else(|e| {
-        eprintln!("Failed to parse chain XML: {e}");
-        process::exit(1);
-    });
-    let mat = match get_arg(args, "--rates") {
-        Some(rpath) => {
-            let rates = load_rates(&chain, &rpath);
-            chain.form_matrix(&rates, None)
-        }
-        None => chain.decay_matrix(),
-    };
+    validate_flags(args, &["--chain", "--rates"], &[]);
+    let chain = load_chain(&require_arg(args, "--chain"));
+    let mat = load_matrix(args, &chain);
 
     println!(
         "# nrows={} ncols={} nnz={}",
@@ -246,11 +319,19 @@ fn cmd_matrix_dump(args: &[String]) {
     }
 }
 
+/// Reads a depletion chain with at least one nuclide.
 fn load_chain(path: &str) -> DepletionChain {
-    DepletionChain::from_xml_file(path).unwrap_or_else(|e| {
-        eprintln!("Failed to parse chain XML: {e}");
-        process::exit(1);
-    })
+    let chain = DepletionChain::from_xml_file(path)
+        .unwrap_or_else(|e| fail(1, format!("Failed to parse chain XML: {e}")));
+    if chain.is_empty() {
+        fail(1, format!("Chain '{path}' has no nuclides"));
+    }
+    chain
+}
+
+/// Result of a CRAM solve or factorization.
+fn solved<T>(result: Result<T, SolverError>) -> T {
+    result.unwrap_or_else(|e| fail(1, format!("CRAM solve failed: {e}")))
 }
 
 /// Transmutation matrix with the optional `--rates`, or the decay matrix.
@@ -262,6 +343,18 @@ fn load_matrix(args: &[String], chain: &DepletionChain) -> CscMatrix {
 }
 
 fn cmd_run(args: &[String]) {
+    validate_flags(
+        args,
+        &[
+            "--chain",
+            "--order",
+            "--dt",
+            "--substeps",
+            "--init",
+            "--rates",
+        ],
+        &[],
+    );
     let chain = load_chain(&require_arg(args, "--chain"));
     let order = parse_order(&require_arg(args, "--order"));
     let mat = load_matrix(args, &chain);
@@ -269,10 +362,14 @@ fn cmd_run(args: &[String]) {
 }
 
 fn cmd_decay(args: &[String]) {
-    if args.iter().any(|a| a == "--rates") {
-        eprintln!("`decay` has no reactions; use `run` with --rates");
-        process::exit(2);
+    if has_flag(args, "--rates") {
+        fail(2, "`decay` has no reactions; use `run` with --rates");
     }
+    validate_flags(
+        args,
+        &["--chain", "--init", "--dt", "--order", "--substeps"],
+        &[],
+    );
     let chain = load_chain(&require_arg(args, "--chain"));
     let order = get_arg(args, "--order").map_or(CramOrder::Cram48, |s| parse_order(&s));
     solve_and_print(args, &chain, &chain.decay_matrix(), order, 10);
@@ -288,16 +385,13 @@ fn solve_and_print(
     top: usize,
 ) {
     require_arg(args, "--dt");
-    let dt: f64 = parse_arg(args, "--dt").unwrap_or_default();
-    let substeps: usize = parse_arg(args, "--substeps").unwrap_or(1);
+    let dt = parse_quantity(args, "--dt").unwrap_or_default();
+    let substeps = parse_count(args, "--substeps").unwrap_or(1);
     let n0 = load_init_vector(chain, &require_arg(args, "--init"));
 
     let solver = CramSolver::new(order);
     let t0 = Instant::now();
-    let n_end = solver.solve(mat, &n0, dt, substeps).unwrap_or_else(|e| {
-        eprintln!("CRAM solve failed: {e}");
-        process::exit(1);
-    });
+    let n_end = solved(solver.solve(mat, &n0, dt, substeps));
     let elapsed_us = t0.elapsed().as_secs_f64() * 1e6;
 
     let metrics = compute_metrics(chain, &n_end);
@@ -351,10 +445,10 @@ fn solve_and_print(
             .filter(|(_, w)| *w > 0.0)
             .map(|(name, w)| {
                 format!(
-                    "    {{\"nuclide\": \"{}\", \"decay_heat_w\": {}, \"percent\": {:.4}}}",
+                    "    {{\"nuclide\": \"{}\", \"decay_heat_w\": {}, \"percent\": {}}}",
                     json_escape(name),
                     json_f64(*w),
-                    100.0 * w / metrics.total_decay_heat_w
+                    json_f64(100.0 * w / metrics.total_decay_heat_w)
                 )
             })
             .collect();
@@ -389,17 +483,25 @@ fn order_number(order: CramOrder) -> u32 {
 }
 
 fn cmd_bench(args: &[String]) {
+    validate_flags(
+        args,
+        &[
+            "--chain",
+            "--rates",
+            "--order",
+            "--dt",
+            "--substeps",
+            "--iters",
+        ],
+        &[],
+    );
     let orders = match get_arg(args, "--order") {
         Some(s) => vec![parse_order(&s)],
         None => vec![CramOrder::Cram16, CramOrder::Cram48],
     };
-    let dt: f64 = parse_arg(args, "--dt").unwrap_or(30.0 * DAY);
-    let substeps: usize = parse_arg(args, "--substeps").unwrap_or(1);
-    let iters: usize = parse_arg(args, "--iters").unwrap_or(50);
-    if substeps == 0 || iters == 0 {
-        eprintln!("--substeps and --iters must be positive");
-        process::exit(2);
-    }
+    let dt = parse_quantity(args, "--dt").unwrap_or(30.0 * DAY);
+    let substeps = parse_count(args, "--substeps").unwrap_or(1);
+    let iters = parse_count(args, "--iters").unwrap_or(50);
 
     let (mat, n0) = match get_arg(args, "--chain") {
         Some(path) => {
@@ -415,9 +517,8 @@ fn cmd_bench(args: &[String]) {
             (mat, n0)
         }
         None => {
-            if args.iter().any(|a| a == "--rates") {
-                eprintln!("--rates needs --chain");
-                process::exit(2);
+            if has_flag(args, "--rates") {
+                fail(2, "--rates needs --chain");
             }
             let mat = synthetic_matrix(true);
             eprintln!(
@@ -445,37 +546,34 @@ fn bench_order(
     let solver = CramSolver::new(order);
 
     let mut acc = 0.0_f64;
-    let res = solver.solve(mat, n0, dt, substeps).unwrap_or_else(|e| {
-        eprintln!("CRAM solve failed: {e}");
-        process::exit(1);
-    });
+    let res = solved(solver.solve(mat, n0, dt, substeps));
     acc += res[0];
 
     let t0 = Instant::now();
     for _ in 0..iters {
-        let out = solver.solve(mat, n0, dt, substeps).expect("bench solve");
+        let out = solved(solver.solve(mat, n0, dt, substeps));
         acc += out[0];
     }
     let full_us = t0.elapsed().as_secs_f64() * 1e6 / (iters as f64);
 
     let step_dt = dt / (substeps as f64);
-    let prepared = solver.prepare(mat, step_dt).expect("prepare");
+    let prepared = solved(solver.prepare(mat, step_dt));
     let t1 = Instant::now();
     for _ in 0..iters {
-        let out = prepared.apply(n0, substeps).expect("apply");
+        let out = solved(prepared.apply(n0, substeps));
         acc += out[0];
     }
     let reuse_us = t1.elapsed().as_secs_f64() * 1e6 / (iters as f64);
 
     println!(
-        "{{\"order\": {}, \"nnz\": {}, \"substeps\": {}, \"iters\": {}, \"full_solve_us\": {:.3}, \"reuse_solve_us\": {:.3}, \"checksum\": {:.6e}}}",
+        "{{\"order\": {}, \"nnz\": {}, \"substeps\": {}, \"iters\": {}, \"full_solve_us\": {}, \"reuse_solve_us\": {}, \"checksum\": {}}}",
         order_number(order),
         mat.nnz(),
         substeps,
         iters,
-        full_us,
-        reuse_us,
-        acc
+        json_f64(full_us),
+        json_f64(reuse_us),
+        json_f64(acc)
     );
 }
 
@@ -602,25 +700,42 @@ fn resonance_integral(e: &[f64], y: &[f64]) -> f64 {
         .sum()
 }
 
+/// Range of the comparison [eV] from `--e-lo`, `--e-hi` and `--full-grid`.
+fn energy_range(args: &[String]) -> (f64, f64) {
+    let e_lo = parse_quantity(args, "--e-lo");
+    let e_hi = parse_quantity(args, "--e-hi");
+    if has_flag(args, "--full-grid") {
+        if e_lo.or(e_hi).is_some() {
+            fail(2, "--full-grid cannot be combined with --e-lo or --e-hi");
+        }
+        return (0.0, f64::INFINITY);
+    }
+    let (e_lo, e_hi) = (e_lo.unwrap_or(1.0), e_hi.unwrap_or(100.0));
+    if e_lo >= e_hi {
+        fail(
+            2,
+            format!("--e-lo ({e_lo} eV) must be below --e-hi ({e_hi} eV)"),
+        );
+    }
+    (e_lo, e_hi)
+}
+
 fn cmd_broaden(args: &[String]) {
+    validate_flags(
+        args,
+        &["--h5", "--mt", "--from", "--to", "--e-lo", "--e-hi"],
+        &["--full-grid"],
+    );
     let h5_path = require_arg(args, "--h5");
-    let mt: u32 = require_arg(args, "--mt").parse().unwrap_or_else(|_| {
-        eprintln!("Invalid --mt");
-        process::exit(2);
-    });
+    let mt: u32 = require_arg(args, "--mt")
+        .parse()
+        .unwrap_or_else(|_| fail(2, "Invalid --mt"));
     let from_t = require_arg(args, "--from");
     let to_t = require_arg(args, "--to");
-    let e_lo: f64 = get_arg(args, "--e-lo")
-        .map(|s| s.parse().expect("Invalid --e-lo"))
-        .unwrap_or(1.0);
-    let e_hi: f64 = get_arg(args, "--e-hi")
-        .map(|s| s.parse().expect("Invalid --e-hi"))
-        .unwrap_or(100.0);
+    let (e_lo, e_hi) = energy_range(args);
 
-    let r = compare_broadening(&h5_path, mt, &from_t, &to_t, e_lo, e_hi).unwrap_or_else(|e| {
-        eprintln!("{e}");
-        process::exit(1);
-    });
+    let r = compare_broadening(&h5_path, mt, &from_t, &to_t, e_lo, e_hi)
+        .unwrap_or_else(|(code, message)| fail(code, message));
 
     println!(
         "{{\n  \"nuclide\": \"{}\",\n  \"mt\": {},\n  \"from\": \"{}\",\n  \"to\": \"{}\",\n  \"n_eval\": {},\n  \"elapsed_ms\": {},\n  \"peak_energy_ev\": {},\n  \"peak_rust\": {},\n  \"peak_njoy\": {},\n  \"peak_rel_err\": {},\n  \"integral_rel_err\": {},\n  \"res_integral_rel_err\": {},\n  \"p50_rel_err\": {},\n  \"p99_rel_err\": {},\n  \"max_rel_err\": {}\n}}",
@@ -659,7 +774,7 @@ struct BroadeningComparison {
 }
 
 /// Broadens reaction `mt` from `from_t` to `to_t` and compares it with the
-/// library on `[e_lo, e_hi]`, or on the full grid if `e_lo >= e_hi`.
+/// library on `[e_lo, e_hi]`. Errors carry the exit code of the command.
 fn compare_broadening(
     h5_path: impl AsRef<Path>,
     mt: u32,
@@ -667,36 +782,54 @@ fn compare_broadening(
     to_t: &str,
     e_lo: f64,
     e_hi: f64,
-) -> Result<BroadeningComparison, String> {
+) -> Result<BroadeningComparison, (i32, String)> {
     let h5_path = h5_path.as_ref();
-    let nuc = EndfNuclide::open(h5_path)
-        .map_err(|e| format!("Failed to open HDF5 '{}': {e}", h5_path.display()))?;
+    let nuc = EndfNuclide::open(h5_path).map_err(|e| {
+        (
+            1,
+            format!("Failed to open HDF5 '{}': {e}", h5_path.display()),
+        )
+    })?;
     let kt = |t: &str| {
         nuc.kt_ev(t)
-            .map_err(|e| format!("Failed to read kT({t}): {e}"))
+            .map_err(|e| (1, format!("Failed to read kT({t}): {e}")))
     };
     let table = |t: &str| {
         nuc.reaction_full_grid(mt, t)
-            .map_err(|e| format!("Failed to read MT={mt} at {t}: {e}"))
+            .map_err(|e| (1, format!("Failed to read MT={mt} at {t}: {e}")))
     };
     let delta_kt = kt(to_t)? - kt(from_t)?;
+    if delta_kt <= 0.0 {
+        return Err((
+            2,
+            format!("Cannot broaden from {from_t} to {to_t}: --to must be the higher temperature"),
+        ));
+    }
     let (e_in, xs_in) = table(from_t)?;
     let (e_ref_full, xs_ref_full) = table(to_t)?;
 
-    // Slice evaluation grid inside [e_lo, e_hi] (or full grid if e_lo >= e_hi)
-    let (e_eval, xs_ref): (Vec<f64>, Vec<f64>) = if e_lo < e_hi {
-        e_ref_full
-            .iter()
-            .copied()
-            .zip(xs_ref_full.iter().copied())
-            .filter(|&(e, _)| e >= e_lo && e <= e_hi)
-            .unzip()
-    } else {
-        (e_ref_full, xs_ref_full)
-    };
+    // Only a damaged file fails here, and the kernel would panic on it.
+    if !(delta_kt.is_finite()
+        && nuc.awr.is_finite()
+        && nuc.awr > 0.0
+        && !e_in.is_empty()
+        && e_in.iter().all(is_quantity)
+        && e_in.windows(2).all(|w| w[0] <= w[1]))
+    {
+        return Err((
+            1,
+            format!("Invalid kT, mass or energy grid for MT={mt} at {from_t}"),
+        ));
+    }
+
+    let (e_eval, xs_ref): (Vec<f64>, Vec<f64>) = e_ref_full
+        .into_iter()
+        .zip(xs_ref_full)
+        .filter(|&(e, _)| e >= e_lo && e <= e_hi)
+        .unzip();
 
     if e_eval.is_empty() {
-        return Err(format!("No grid points in [{e_lo}, {e_hi}] eV"));
+        return Err((1, format!("No grid points in [{e_lo}, {e_hi}] eV")));
     }
 
     let config = Sigma1Config {
@@ -765,47 +898,36 @@ fn compare_broadening(
 }
 
 fn cmd_deplete(args: &[String]) {
+    validate_flags(
+        args,
+        &[
+            "--chain",
+            "--micro-xs",
+            "--init",
+            "--integrator",
+            "--order",
+            "--substeps",
+            "--steps",
+        ],
+        &[],
+    );
     let chain_path = require_arg(args, "--chain");
     let xs_path = require_arg(args, "--micro-xs");
     let init_path = require_arg(args, "--init");
     let integrator = parse_integrator(&require_arg(args, "--integrator"));
     let order = parse_order(&require_arg(args, "--order"));
-    let substeps: usize = get_arg(args, "--substeps")
-        .map(|s| s.parse().expect("Invalid --substeps"))
-        .unwrap_or(1);
-    let steps_arg = require_arg(args, "--steps");
+    let substeps = parse_count(args, "--substeps").unwrap_or(1);
+    let steps = parse_steps(&require_arg(args, "--steps")).unwrap_or_else(|e| fail(2, e));
 
-    let mut steps = Vec::new();
-    for item in steps_arg.split(',') {
-        let item = item.trim();
-        if item.is_empty() {
-            continue;
-        }
-        let (dt_s, p_s) = item.split_once(':').unwrap_or_else(|| {
-            eprintln!("Invalid step spec '{item}' (expected dt:power_w)");
-            process::exit(2);
-        });
-        let dt: f64 = dt_s.parse().expect("Invalid dt");
-        let power_w: f64 = p_s.parse().expect("Invalid power_w");
-        steps.push(DepletionStep {
-            dt,
-            mode: NormalizationMode::ConstantPower { power_w },
-        });
-    }
-
-    let chain = DepletionChain::from_xml_file(&chain_path).unwrap_or_else(|e| {
-        eprintln!("Failed to parse chain XML: {e}");
-        process::exit(1);
-    });
-    let micro_xs = load_micro_xs(&xs_path);
+    let chain = load_chain(&chain_path);
+    let micro_xs = load_micro_xs(&chain, &xs_path);
     let n0 = load_init_vector(&chain, &init_path);
 
     let sim = DepletionSimulator::new(&chain, &micro_xs, integrator, order, substeps);
     let t0 = Instant::now();
-    let snaps = sim.run(&n0, &steps).unwrap_or_else(|e| {
-        eprintln!("Depletion simulation failed: {e}");
-        process::exit(1);
-    });
+    let snaps = sim
+        .run(&n0, &steps)
+        .unwrap_or_else(|e| fail(1, format!("Depletion simulation failed: {e}")));
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
 
     let mut out = String::with_capacity(65536);
@@ -912,22 +1034,42 @@ fn build_collapsed_pwr_library(
 }
 
 fn cmd_scenarios(args: &[String]) {
+    validate_flags(args, &["--chain", "--h5-dir", "--temp"], &[]);
     let chain_path = require_arg(args, "--chain");
     let h5_dir = require_arg(args, "--h5-dir");
     let temp_label = get_arg(args, "--temp").unwrap_or_else(|| "900K".to_string());
 
-    let chain = DepletionChain::from_xml_file(&chain_path).unwrap_or_else(|e| {
-        eprintln!("Failed to parse chain XML: {e}");
-        process::exit(1);
-    });
-    let (micro_xs, loaded_nuclides) =
-        build_collapsed_pwr_library(&chain, Path::new(&h5_dir), &temp_label);
+    let chain = load_chain(&chain_path);
+    let index = |name: &str| {
+        chain.nuclide_index(name).unwrap_or_else(|| {
+            fail(
+                1,
+                format!("`scenarios` needs {name}, which is not in chain '{chain_path}'"),
+            )
+        })
+    };
 
     // Fresh PWR UO2 fuel (1 cm^3 equivalent)
     let mut n_fresh = vec![0.0_f64; chain.len()];
-    n_fresh[chain.nuclide_index("U235").unwrap()] = 9.5e20;
-    n_fresh[chain.nuclide_index("U238").unwrap()] = 2.18e22;
-    n_fresh[chain.nuclide_index("U234").unwrap()] = 7.5e18;
+    n_fresh[index("U235")] = 9.5e20;
+    n_fresh[index("U238")] = 2.18e22;
+    n_fresh[index("U234")] = 7.5e18;
+    let i135_idx = index("I135");
+    let xe135_idx = index("Xe135");
+    let pm149_idx = index("Pm149");
+    let sm149_idx = index("Sm149");
+
+    if !Path::new(&h5_dir).is_dir() {
+        fail(1, format!("--h5-dir '{h5_dir}' is not a directory"));
+    }
+    let (micro_xs, loaded_nuclides) =
+        build_collapsed_pwr_library(&chain, Path::new(&h5_dir), &temp_label);
+    if loaded_nuclides == 0 {
+        fail(
+            1,
+            format!("No chain nuclide has data at '{temp_label}' in '{h5_dir}' (temperatures are written like 900K)"),
+        );
+    }
 
     // Representative PWR high-power / peak-rated UO2 fuel pellet (~100 W/gU -> ~950 W/cm^3
     // -> total flux ~5.5e14 n/cm^2-s, thermal flux ~6.6e13 n/cm^2-s, classic ~9-10 hr Xe-135 peak).
@@ -942,6 +1084,10 @@ fn cmd_scenarios(args: &[String]) {
         CramOrder::Cram48,
         1,
     );
+    let irradiate = |steps: &[DepletionStep]| {
+        sim.run(&n_fresh, steps)
+            .unwrap_or_else(|e| fail(1, format!("Irradiation failed: {e}")))
+    };
     let irr_30d = vec![
         DepletionStep {
             dt: 10.0 * day,
@@ -949,13 +1095,9 @@ fn cmd_scenarios(args: &[String]) {
         };
         3
     ];
-    let snaps_30d = sim.run(&n_fresh, &irr_30d).expect("30d irradiation");
-    let n_eq = &snaps_30d.last().unwrap().atoms;
-
-    let i135_idx = chain.nuclide_index("I135").unwrap();
-    let xe135_idx = chain.nuclide_index("Xe135").unwrap();
-    let pm149_idx = chain.nuclide_index("Pm149").unwrap();
-    let sm149_idx = chain.nuclide_index("Sm149").unwrap();
+    let snaps_30d = irradiate(&irr_30d);
+    let shutdown = &snaps_30d[irr_30d.len()];
+    let n_eq = &shutdown.atoms;
 
     let lam_i = chain.nuclides[i135_idx].decay_constant();
     let lam_xe = chain.nuclides[xe135_idx].decay_constant();
@@ -968,7 +1110,7 @@ fn cmd_scenarios(args: &[String]) {
 
     // Xe-135: 0 to 48 hours in 600s (10 min) increments
     let dt_xe = 600.0;
-    let prep_xe = cram.prepare(&decay_mat, dt_xe).expect("prepare xe");
+    let prep_xe = solved(cram.prepare(&decay_mat, dt_xe));
     let mut y_xe = n_eq.clone();
     let i0 = n_eq[i135_idx];
     let xe0 = n_eq[xe135_idx];
@@ -986,7 +1128,7 @@ fn cmd_scenarios(args: &[String]) {
     let xe_eff_0 = xe0 + xe_m1_0;
 
     for step in 1..=(48 * 6) {
-        y_xe = prep_xe.apply(&y_xe, 1).expect("xe step");
+        y_xe = solved(prep_xe.apply(&y_xe, 1));
         let t_s = (step as f64) * dt_xe;
         let xe_val = y_xe[xe135_idx];
         if xe_val > peak_xe {
@@ -1006,7 +1148,7 @@ fn cmd_scenarios(args: &[String]) {
 
     // Sm-149: 0 to 500 hours in 1-hour increments
     let dt_sm = 3600.0;
-    let prep_sm = cram.prepare(&decay_mat, dt_sm).expect("prepare sm");
+    let prep_sm = solved(cram.prepare(&decay_mat, dt_sm));
     let mut y_sm = n_eq.clone();
     let pm0 = n_eq[pm149_idx];
     let sm0 = n_eq[sm149_idx];
@@ -1015,7 +1157,7 @@ fn cmd_scenarios(args: &[String]) {
     let pm_eff_0 = pm0 + nd149_0;
     let mut sm_bateman_max_rel = 0.0_f64;
     for step in 1..=500 {
-        y_sm = prep_sm.apply(&y_sm, 1).expect("sm step");
+        y_sm = solved(prep_sm.apply(&y_sm, 1));
         let t_s = (step as f64) * dt_sm;
         if t_s >= 20.0 * 3600.0 {
             let (_, sm_ana) = sm149_shutdown_analytical(pm_eff_0, sm0, lam_pm, t_s);
@@ -1037,15 +1179,13 @@ fn cmd_scenarios(args: &[String]) {
         };
         12
     ];
-    let snaps_365d = sim.run(&n_fresh, &irr_365d).expect("365d irradiation");
-    let n_eol = &snaps_365d.last().unwrap().atoms;
+    let snaps_365d = irradiate(&irr_365d);
+    let n_eol = &snaps_365d[irr_365d.len()].atoms;
 
     let cool_times = [1.0, 10.0, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8];
     let mut curve_json = String::new();
     for (ci, &t_cool) in cool_times.iter().enumerate() {
-        let n_cool = cram
-            .solve(&decay_mat, n_eol, t_cool, 1)
-            .expect("cool solve");
+        let n_cool = solved(cram.solve(&decay_mat, n_eol, t_cool, 1));
         let m = compute_metrics(&chain, &n_cool);
         let dh_ratio_cram = m.total_decay_heat_w / power_w;
         let dh_ratio_ww = way_wigner_decay_heat_ratio(t_cool, t_irr_s);
@@ -1081,7 +1221,7 @@ fn cmd_scenarios(args: &[String]) {
         "{{\n  \"loaded_endf_nuclides\": {loaded_nuclides},\n  \"temp\": \"{}\",\n  \"power_w\": {},\n  \"eq_flux_n_cm2_s\": {},\n  \"xe135\": {{\n    \"peak_time_hr\": {},\n    \"analytical_peak_time_hr\": {},\n    \"peak_to_eq_ratio\": {},\n    \"bateman_max_rel_err\": {}\n  }},\n  \"sm149\": {{\n    \"sm0\": {},\n    \"sm_500h\": {},\n    \"sm_inf_analytical\": {},\n    \"buildup_ratio\": {},\n    \"bateman_max_rel_err\": {}\n  }},\n  \"decay_heat_curve\": [\n{curve_json}  ]\n}}",
         json_escape(&temp_label),
         json_f64(power_w),
-        json_f64(snaps_30d.last().unwrap().flux_n_cm2_s),
+        json_f64(shutdown.flux_n_cm2_s),
         json_f64(peak_t_s / 3600.0),
         json_f64(ana_peak_s / 3600.0),
         json_f64(peak_xe / xe0.max(1e-300)),
@@ -1153,15 +1293,7 @@ fn log_grid(lo: f64, hi: f64, n: usize) -> Vec<f64> {
 const ORDERS: [CramOrder; 2] = [CramOrder::Cram16, CramOrder::Cram48];
 
 fn cmd_verify(args: &[String]) {
-    let known = ["--chain", "--h5-dir"];
-    if let Some(bad) = args
-        .iter()
-        .step_by(2)
-        .find(|a| !known.contains(&a.as_str()))
-    {
-        eprintln!("Unknown argument for verify: {bad}");
-        process::exit(2);
-    }
+    validate_flags(args, &["--chain", "--h5-dir"], &[]);
     let chain_path = get_arg(args, "--chain");
     let h5_dir = get_arg(args, "--h5-dir");
 
@@ -1521,12 +1653,17 @@ fn verify_njoy(report: &mut Report, dir: &Path) {
             );
             report.below("peak cross section", r.peak_rel_err, 1e-4);
         }
-        Err(e) => report.check(false, "U238.h5", &e),
+        Err((_, e)) => report.check(false, "U238.h5", &e),
     }
 }
 
 fn main() {
-    let args: Vec<String> = env::args().collect();
+    let args: Vec<String> = env::args_os()
+        .map(|arg| {
+            arg.into_string()
+                .unwrap_or_else(|arg| fail(2, format!("Argument is not valid Unicode: {arg:?}")))
+        })
+        .collect();
     if args.len() < 2 {
         usage();
     }
@@ -1544,6 +1681,96 @@ fn main() {
         other => {
             eprintln!("Unknown command: {other}\n");
             usage();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chain() -> DepletionChain {
+        DepletionChain::from_xml_str(INTEGRATOR_CHAIN).unwrap()
+    }
+
+    #[test]
+    fn flags_are_checked() {
+        let check = |line: &str| {
+            let args: Vec<String> = line.split_whitespace().map(str::to_string).collect();
+            check_flags(&args, &["--rates", "--dt"], &["--full-grid"])
+        };
+        // Whether a value makes sense is checked when it is parsed.
+        for line in ["", "--dt -1", "--full-grid --dt 1 --rates r.tsv"] {
+            assert_eq!(check(line), Ok(()), "{line}");
+        }
+        for (line, problem) in [
+            ("--rate r.tsv", "Unknown flag: --rate "),
+            ("--dt=1", "Unknown flag: --dt=1 "),
+            ("r.tsv", "Unexpected argument: r.tsv "),
+            ("--full-grid 1", "Unexpected argument: 1 "),
+            ("--rates", "Missing value for flag: --rates"),
+            ("--rates --dt 1", "Missing value for flag: --rates"),
+            ("--dt 1 --dt 2", "Flag given more than once: --dt"),
+        ] {
+            assert!(check(line).unwrap_err().starts_with(problem), "{line}");
+        }
+        let empty = ["--rates".to_string(), String::new()];
+        assert!(check_flags(&empty, &["--rates"], &[]).is_err());
+    }
+
+    #[test]
+    fn steps_are_checked() {
+        let steps = parse_steps("86400:150, 3600:0,").unwrap();
+        let got: Vec<_> = steps.iter().map(|s| (s.dt, s.mode)).collect();
+        let power = |power_w| NormalizationMode::ConstantPower { power_w };
+        assert_eq!(got, [(86400.0, power(150.0)), (3600.0, power(0.0))]);
+        for bad in [
+            "1", "x:1", "1:x", ":", "1:2:3", "nan:1", "1:nan", "inf:1", "1:inf", "1e999:1", "-1:1",
+            "1:-1",
+        ] {
+            assert!(parse_steps(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn inventories_are_checked() {
+        let text = "# fuel\nU235 1e20\n\n  Xe135\t-2.5 ignored\nU235 2e20\n";
+        let n0 = parse_inventory(&chain(), text).unwrap();
+        assert_eq!(n0, [3e20, 0.0, 0.0, 0.0, -2.5, 0.0]);
+        for bad in [
+            "U235",
+            "U235 many",
+            "U235 NaN",
+            "U235 -inf",
+            "U235 1e308\nU235 1e308",
+            "U236 1",
+        ] {
+            assert!(parse_inventory(&chain(), bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn reaction_tables_are_checked() {
+        let rows = parse_reactions("# barns\nU235 fission 45.0\n\nU238 (n,gamma) 0\n").unwrap();
+        assert_eq!(
+            rows,
+            [(2, "U235", "fission", 45.0), (4, "U238", "(n,gamma)", 0.0)]
+        );
+        for value in ["", "x", "nan", "inf", "-1"] {
+            let error = parse_reactions(&format!("\nU235 fission {value}")).unwrap_err();
+            assert!(error.starts_with("line 2: "), "{error}");
+        }
+    }
+
+    #[test]
+    fn json_is_valid_for_any_value() {
+        assert_eq!(
+            json_escape("\"\\\n\r\t\0\u{8}\u{1f} µ\u{7f}"),
+            "\\\"\\\\\\n\\r\\t\\u0000\\u0008\\u001f µ\u{7f}"
+        );
+        assert_eq!(json_f64(-1.5), "-1.50000000000000000e0");
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(json_f64(v), "null");
         }
     }
 }
